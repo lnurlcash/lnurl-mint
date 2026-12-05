@@ -38,7 +38,9 @@ def spark_node(node: FakeNode, monkeypatch: pytest.MonkeyPatch) -> FakeNode:
     spark._create_invoice_spark produces, forcing the router down its
     decode-the-hash path."""
 
-    async def spark_create_invoice(amount_msat: int, config, memo: str = "lnurlcash mint"):
+    async def spark_create_invoice(
+        amount_msat: int, config, memo: str = "lnurlcash mint", description_for_hash=None, expiry_secs=None
+    ):
         preimage = urandom(32)
         payment_hash = sha256(preimage).hexdigest()
         node.last_preimage = preimage
@@ -51,7 +53,8 @@ def spark_node(node: FakeNode, monkeypatch: pytest.MonkeyPatch) -> FakeNode:
 
 def note_value(client: TestClient, k1: str) -> int | None:
     data = client.get(f"/w?k1={k1}").json()
-    if data.get("status") == "ERROR":
+    if data.get("status") == "ERROR" or data["maxWithdrawable"] == 0:
+        # unknown, or pending or burned: worth 0 (LUD-25)
         return None
     return data["maxWithdrawable"]
 
@@ -108,7 +111,9 @@ def test_no_preimage_mint_serves_its_secret_only_through_verify(
 def test_undecodable_invoice_from_a_no_preimage_backend_is_a_logged_500(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ):
-    async def broken_create_invoice(amount_msat: int, config, memo: str = "lnurlcash mint"):
+    async def broken_create_invoice(
+        amount_msat: int, config, memo: str = "lnurlcash mint", description_for_hash=None, expiry_secs=None
+    ):
         return "not-an-invoice", None
 
     monkeypatch.setattr(router_module, "create_invoice", broken_create_invoice)
@@ -152,13 +157,14 @@ def test_offline_verification_signs_with_the_seed_derived_key():
     # backend signs it locally with a dedicated seed-derived key instead -
     # spec-conformant (mintPubkey may be any secp256k1 key), same wire
     # format as lnd/cln, verifiable by the standard helper
+    from lnurl_mint.bech32m import encode_cs1
     from lnurl_mint.signing import mint_pubkey, verify_note
     from lnurl_mint.spark import signing_pubkey_hex
 
-    message = "LNURLcash:testserver:5000:" + "ab" * 32
+    message = "LNURLcash:testserver:5000:" + "ab" * 32 + ":1800000000"
     r_s, recovery_id = _run(spark_module._sign_message_spark(message, SPARK_CONFIG))
-    signature = (r_s + bytes([recovery_id])).hex()
-    assert verify_note(signing_pubkey_hex(SPARK_CONFIG), "ab" * 32, "testserver", 5000, signature)
+    cs1 = encode_cs1(5000, r_s + bytes([recovery_id]), 1800000000)
+    assert verify_note(signing_pubkey_hex(SPARK_CONFIG), "ab" * 32, "testserver", cs1) == 1800000000
     assert _run(mint_pubkey(SPARK_CONFIG)) == signing_pubkey_hex(SPARK_CONFIG)
 
 
@@ -180,3 +186,14 @@ def test_mint_address_discovery_omits_mint_pubkey_for_spark(client: TestClient, 
     data = client.get(f"/.well-known/lnurlw/{settings.username}").json()
     assert data["nodeUri"] == "02" + "ab" * 32
     assert "mintPubkey" not in data
+
+
+def test_the_spark_backend_is_refused_at_startup():
+    """Disabled until it can pay every melt LUD-25 requires (amountless, and
+    a note's value rounded down to whole sats)."""
+    from pydantic import ValidationError
+
+    from lnurl_mint.config import Settings
+
+    with pytest.raises(ValidationError, match="spark is disabled"):
+        Settings(fundingsource_backend="spark")

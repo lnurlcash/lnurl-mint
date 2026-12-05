@@ -39,12 +39,14 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+import lnurl_mint.node as node_module
 import lnurl_mint.router as router_module
+import lnurl_mint.signing as signing_module
 from lnurl_mint.config import settings
 from lnurl_mint.db import notes
 from lnurl_mint.node import PaymentResult
 from lnurl_mint.server import app
-from tests.conftest import bearer_id, fake_invoice, fresh_secret
+from tests.conftest import FakeNode, bearer_id, fake_invoice, fresh_secret
 
 VALUE = 100_000
 
@@ -65,7 +67,7 @@ class InFlightNode:
         self.pay_release = asyncio.Event()  # the test lets the payment through
         self.is_payment_complete_calls = 0
 
-    async def create_invoice(self, amount_msat, config, memo=""):
+    async def create_invoice(self, amount_msat, config, memo="", description_for_hash=None, expiry_secs=None):
         preimage = urandom(32)
         self.last_preimage = preimage
         ph = sha256(preimage).hexdigest()
@@ -78,7 +80,7 @@ class InFlightNode:
     async def invoice_preimage(self, ph, config):
         return self.preimages.get(ph) if ph in self.settled else None
 
-    async def pay_invoice(self, invoice, config, fee_limit_msat):
+    async def pay_invoice(self, invoice, config, fee_limit_msat, amount_msat=None):
         # entered, but parked before any RPC reaches the funding source -
         # the node has no record of this attempt yet
         self.pay_started.set()
@@ -104,6 +106,11 @@ def inflight(monkeypatch: pytest.MonkeyPatch) -> InFlightNode:
     monkeypatch.setattr(router_module, "is_payment_complete", node.is_payment_complete)
     # no real backoff in tests - see conftest.py's node fixture
     monkeypatch.setattr(router_module, "_CONFIRMATION_RETRY_DELAYS_SECONDS", ())
+    # every note's certificate is signed (LUD-25): a FakeNode's identity
+    signer = FakeNode()
+    monkeypatch.setattr(signing_module, "sign_message", signer.sign_message)
+    monkeypatch.setattr(node_module, "fetch_node_info", signer.fetch_node_info)
+    monkeypatch.setattr(node_module, "_node_info_cache", None)
     return node
 
 
@@ -137,7 +144,7 @@ def test_reconcile_skips_a_note_whose_melt_is_in_flight(inflight: InFlightNode):
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
             # the melt: mark_pending lands synchronously in the handler, the
             # payment is attempted by a background task after the response
-            melt_task = asyncio.create_task(ac.get(f"/w/cb?k1={k1}&pr={melt_pr}"))
+            melt_task = asyncio.create_task(ac.get("/w/cb", params={"k1": k1, "pr": melt_pr}))
             # wait until _melt_pay is INSIDE pay_invoice, parked before any
             # RPC registers the attempt at the funding source
             await asyncio.wait_for(inflight.pay_started.wait(), timeout=5)
@@ -153,7 +160,7 @@ def test_reconcile_skips_a_note_whose_melt_is_in_flight(inflight: InFlightNode):
             assert notes.note_pending(note_id) is True
 
             # the holder's rotate still fails - the value was never freed
-            res = await ac.get(f"/w/cb?k1={k1}&p1={attacker_h}")
+            res = await ac.post("/w/cb", data={"k1": k1, "p": attacker_h})
             assert res.json() == {"status": "ERROR", "reason": "pending"}
 
             # only now does the melt's payment actually go out

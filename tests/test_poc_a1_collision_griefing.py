@@ -71,8 +71,9 @@ def test_rotate_squat_is_rejected_and_victim_mint_survives(client: TestClient, n
     victim_ph, victim_k1, victim_comment = _pending_victim_mint(client, node)
     assert notes.pending_mint(victim_ph) == VICTIM_AMOUNT
 
-    resp = client.get(f"/w/cb?k1={attacker_k1}&p1={victim_comment}")
-    _assert_squat_rejected(resp, attacker_k1, "already in use")
+    resp = client.post("/w/cb", data={"k1": attacker_k1, "p": victim_comment})
+    # named by an open mint invoice: pending (LUD-25's note states)
+    _assert_squat_rejected(resp, attacker_k1, "pending")
     # no squatter note exists under the victim's future id
     assert notes.note_amount(bearer_id(victim_comment)) is None
 
@@ -84,7 +85,7 @@ def test_squatting_the_payment_hash_is_harmless(client: TestClient, node, mint_n
     own bearer note sits beside the victim's, which still materializes."""
     attacker_k1 = mint_note(PLANT_AMOUNT)
     victim_ph, victim_k1, _ = _pending_victim_mint(client, node)
-    assert client.get(f"/w/cb?k1={attacker_k1}&p1={victim_ph}").json()["status"] == "OK"
+    assert client.post("/w/cb", data={"k1": attacker_k1, "p": victim_ph}).json()["status"] == "OK"
     _assert_victim_mint_materializes(client, node, victim_ph, victim_k1)
 
 
@@ -96,16 +97,16 @@ def test_split_and_merge_squats_are_rejected_identically(client: TestClient, nod
     if variant == "split_h":
         k1 = mint_note(PLANT_AMOUNT)
         _, h2 = fresh_secret()
-        resp = client.get(f"/w/cb?k1={k1}&amount=4000&p1={victim_comment}&p2={h2}")
+        resp = client.post("/w/cb", data={"k1": k1, "p": [victim_comment, h2], "amount": 4000})
     elif variant == "split_h2":
         k1 = mint_note(PLANT_AMOUNT)
         _, h = fresh_secret()
-        resp = client.get(f"/w/cb?k1={k1}&amount=4000&p1={h}&p2={victim_comment}")
+        resp = client.post("/w/cb", data={"k1": k1, "p": [h, victim_comment], "amount": 4000})
     else:  # merge
         k1a, k1b = mint_note(6000), mint_note(4000)
-        resp = client.get(f"/w/cb?k1={k1a}&k1={k1b}&p1={victim_comment}")
+        resp = client.post("/w/cb", data={"k1": [k1a, k1b], "p": victim_comment})
         k1 = k1a  # for the atomicity check below (both must survive)
-    assert resp.json() == {"status": "ERROR", "reason": "already in use"}, resp.text
+    assert resp.json() == {"status": "ERROR", "reason": "pending"}, resp.text
     assert notes.note_amount(bearer_id(victim_comment)) is None  # no squatter planted
 
     # atomic: nothing was burned - every input note is still outstanding
@@ -130,7 +131,7 @@ def test_squat_on_an_already_settled_mints_id_is_also_rejected(client: TestClien
     assert notes.mint_settled(victim_ph) is True
 
     attacker_k1 = mint_note(PLANT_AMOUNT)
-    resp = client.get(f"/w/cb?k1={attacker_k1}&p1={sha256(bytes.fromhex(victim_k1)).hexdigest()}")
+    resp = client.post("/w/cb", data={"k1": attacker_k1, "p": sha256(bytes.fromhex(victim_k1)).hexdigest()})
     _assert_squat_rejected(resp, attacker_k1, "already in use")
     # the victim's real note is untouched
     assert notes.note_amount(victim_note_id) == VICTIM_AMOUNT
@@ -141,16 +142,16 @@ def test_legitimate_ids_still_pass_the_guard(client: TestClient, node, mint_note
     rotate, split and merge exactly as before the guard existed."""
     k1 = mint_note(PLANT_AMOUNT)
     _, h = fresh_secret()
-    assert client.get(f"/w/cb?k1={k1}&p1={h}").json()["status"] == "OK"
+    assert client.post("/w/cb", data={"k1": k1, "p": h}).json()["status"] == "OK"
     assert notes.note_amount(bearer_id(h)) == PLANT_AMOUNT
 
     k1b, k1c = mint_note(6000), mint_note(4000)
     _, hm = fresh_secret()
-    assert client.get(f"/w/cb?k1={k1b}&k1={k1c}&p1={hm}").json()["status"] == "OK"
+    assert client.post("/w/cb", data={"k1": [k1b, k1c], "p": hm}).json()["status"] == "OK"
     assert notes.note_amount(bearer_id(hm)) == 10_000
 
     k1d = mint_note(PLANT_AMOUNT)
     _, hs, _, hs2 = *fresh_secret(), *fresh_secret()
-    assert client.get(f"/w/cb?k1={k1d}&amount=4000&p1={hs}&p2={hs2}").json()["status"] == "OK"
+    assert client.post("/w/cb", data={"k1": k1d, "p": [hs, hs2], "amount": 4000}).json()["status"] == "OK"
     assert notes.note_amount(bearer_id(hs)) == 4000
     assert notes.note_amount(bearer_id(hs2)) == PLANT_AMOUNT - 4000

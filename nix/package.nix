@@ -119,6 +119,7 @@ let
       python-dotenv
       bolt11
       httpx
+      idna
       certifi
       pydantic-settings
       qrcode

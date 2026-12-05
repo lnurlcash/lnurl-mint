@@ -57,7 +57,7 @@ def test_w_reports_pending_during_melt_window(client: TestClient, node, mint_not
     payment_gate = threading.Event()
     real_pay_invoice = router_module.pay_invoice
 
-    async def gated_pay_invoice(invoice, config, fee_limit_msat):
+    async def gated_pay_invoice(invoice, config, fee_limit_msat, amount_msat=None):
         for _ in range(600):
             if payment_gate.is_set():
                 break
@@ -71,7 +71,7 @@ def test_w_reports_pending_during_melt_window(client: TestClient, node, mint_not
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
 
             async def melt():
-                return (await ac.get(f"/w/cb?k1={k1}&pr={fake_invoice(VALUE)}")).json()
+                return (await ac.get("/w/cb", params={"k1": k1, "pr": fake_invoice(VALUE)})).json()
 
             async def probe():
                 # wait until the melt has actually reserved the note - the
@@ -82,7 +82,7 @@ def test_w_reports_pending_during_melt_window(client: TestClient, node, mint_not
                     await asyncio.sleep(0.05)
                 probes["w"] = (await ac.get(f"/w?k1={k1}")).json()
                 _, h = fresh_secret()
-                probes["rotate"] = (await ac.get(f"/w/cb?k1={k1}&p1={h}")).json()
+                probes["rotate"] = (await ac.post("/w/cb", data={"k1": k1, "p": h})).json()
                 payment_gate.set()
 
             return await asyncio.gather(melt(), probe())
@@ -90,14 +90,16 @@ def test_w_reports_pending_during_melt_window(client: TestClient, node, mint_not
     melt_body, _ = asyncio.run(gather())
     assert melt_body["status"] == "OK", melt_body  # melt accepted, paid in background
 
-    # DURING the pending window the row said pending=1 - and now BOTH
-    # endpoints tell the same truth, /w with the spec's own reason:
-    assert probes["w"] == {"status": "ERROR", "reason": "pending"}, probes["w"]
+    # DURING the pending window the row said pending=1 - and /w never
+    # advertises it as withdrawable: worth 0, no certificate (LUD-25)
+    assert probes["w"]["maxWithdrawable"] == 0 and "c" not in probes["w"]["lnurlcash"], probes["w"]
     assert probes["rotate"] == {"status": "ERROR", "reason": "pending"}, probes["rotate"]
 
-    # AFTER the melt settles, the note is spent for good - the third,
-    # distinct state (unknown vs pending vs spent all report separately)
-    assert client.get(f"/w?k1={k1}").json() == {"status": "ERROR", "reason": "already in use"}
+    # AFTER the melt settles, the note is burned for good: worth 0 at /w,
+    # "already in use" at the callback (LUD-25's note states)
+    assert client.get(f"/w?k1={k1}").json()["maxWithdrawable"] == 0
+    _, h = fresh_secret()
+    assert client.post("/w/cb", data={"k1": k1, "p": h}).json() == {"status": "ERROR", "reason": "already in use"}
 
 
 def test_w_shows_the_note_again_after_a_failed_melt_restores_it(client: TestClient, node, mint_note):
@@ -109,7 +111,7 @@ def test_w_shows_the_note_again_after_a_failed_melt_restores_it(client: TestClie
     note_id = k1_id(k1)
 
     node.fail_reason = "no route"
-    melt = client.get(f"/w/cb?k1={k1}&pr={fake_invoice(VALUE)}")
+    melt = client.get("/w/cb", params={"k1": k1, "pr": fake_invoice(VALUE)})
     assert melt.json()["status"] == "OK", melt.text
     # TestClient runs background tasks before returning, so by here the
     # failed melt has already restored the note

@@ -7,8 +7,9 @@ from .config import settings
 # app's normal (stdout) logging: every mint (an invoice paid in, crediting
 # a new note) and melt (an invoice paid out, burning one or more notes),
 # so an operator can reconcile actual Lightning routing costs against what
-# this mint collects in fees (the mint fee withheld at mint time, and
-# base_fee_msat on split/merge - see router.py's _mint_fee_msat and LUD-25)
+# this mint collects in fees (the mint fee withheld at mint time - LUD-25
+# charges fees only when value enters, see Settings.mint_credit_msat - and
+# what a melt's invoice leaves of the note's value)
 # without digging through the funding source's own payment history.
 #
 # Written next to the database, same as error.log - see errors.py's own

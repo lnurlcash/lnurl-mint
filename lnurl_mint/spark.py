@@ -348,7 +348,9 @@ def _is_pre_transfer_insufficient_funds(exc: Exception) -> bool:
     )
 
 
-async def _pay_invoice_spark(invoice: str, config: LightningBackendConfig, fee_limit_msat: int) -> PaymentResult:
+async def _pay_invoice_spark(
+    invoice: str, config: LightningBackendConfig, fee_limit_msat: int, amount_msat: int | None = None
+) -> PaymentResult:
     # the SDK's bolt11 surface is sat-denominated here too, and worse than
     # at creation: it CEILS an invoice's msat amount into whole sats before
     # debiting spark leaves (get_invoice_amount_sats: div_ceil(1000)), so

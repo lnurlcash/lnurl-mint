@@ -1,7 +1,10 @@
+import json
+import secrets
 import sqlite3
 import threading
 import time
-from typing import Callable
+from dataclasses import dataclass
+from typing import Callable, Literal
 
 from .config import settings
 from .errors import log_internal_error
@@ -20,6 +23,65 @@ class OutputCollisionError(ValueError):
     def __init__(self, note_id: str) -> None:
         super().__init__("already in use")
         self.note_id = note_id
+
+
+class InvoiceUsedError(ValueError):
+    """Raised when a melt names an invoice another melt is paying, or paid:
+    payments are keyed by payment hash, so that melt's payment would settle
+    this one without any funds moving. Once it failed and restored its
+    notes, the invoice may be melted into again (LUD-25)."""
+
+    def __init__(self) -> None:
+        super().__init__("Invoice already used by an earlier melt - use a fresh one.")
+
+
+# how long a mint invoice stays open, which is how long the Q it names stays
+# pending (LUD-25's note states): a WALLET pays at once or not at all, and an
+# open invoice holds its Q at no cost to whoever asked for it, so LUD-25 asks
+# for short-lived ones. The node's invoice expires with it.
+MINT_INVOICE_EXPIRY_SECONDS = 60 * 60
+
+NoteStateKind = Literal["unknown", "outstanding", "pending", "burned"]
+
+
+@dataclass(frozen=True)
+class NoteState:
+    """Where a Q stands (LUD-25's note states). `amount_msat` is its value
+    while outstanding (0 otherwise); `locked_at` when this mint credited it,
+    where a relative timelock starts - 0 for a Q it never credited, whose
+    relative lock is not checked.
+
+    unknown: never credited and never named by a mint invoice.
+    pending: in a melt whose payment is in flight, or named by an open mint
+    invoice. burned: spent, or named by a mint invoice that expired unpaid."""
+
+    kind: NoteStateKind
+    amount_msat: int = 0
+    locked_at: int = 0
+
+
+@dataclass(frozen=True)
+class OpenMint:
+    """An unpaid, unexpired mint invoice naming a note: what a retry of its
+    request is answered with."""
+
+    payment_hash: str
+    pr: str
+    credit_msat: int  # what the note will be worth: the invoice's quoted credit
+    requested_msat: int | None  # what the invoice was asked for
+
+
+@dataclass(frozen=True)
+class Burn:
+    """What an earlier swap or internal transfer of exactly one set of notes
+    minted: every output and its value, in the order of the request, and
+    the username an internal transfer credited (None for a swap)."""
+
+    outputs: list[tuple[str, int]]
+    to_username: str | None
+
+
+VerifyKind = Literal["mint", "melt", "address_fee"]
 
 
 class NoteStore:
@@ -191,6 +253,26 @@ class NoteStore:
                 " paid INTEGER NOT NULL DEFAULT 0)"
             )
             self._conn.execute("CREATE INDEX IF NOT EXISTS address_fees_username ON address_fees (username)")
+            # LUD-21 verify URLs are unguessable tokens (LUD-25: never derived
+            # from the invoice or its payment hash, which others may know),
+            # one per mint invoice and one per melt; `note_id` is the note a
+            # melt spends, so its retry finds the same token
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS verify_tokens ("
+                " token TEXT PRIMARY KEY,"
+                " payment_hash TEXT NOT NULL,"
+                " kind TEXT NOT NULL,"  # mint, melt or address_fee, see VerifyKind
+                " note_id TEXT)"
+            )
+            self._conn.execute("CREATE INDEX IF NOT EXISTS verify_tokens_note_id ON verify_tokens (note_id)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS verify_tokens_payment_hash ON verify_tokens (payment_hash)")
+            # a swap mints any number of notes (luds bea9255): every output,
+            # as JSON [[id, amount_msat], ...], beside the first two in
+            # id/id2. NULL for a burn from before, which had at most two.
+            self._add_column_if_missing(self._conn, "burns", "outputs", "TEXT")
+            # what a mint invoice was asked for, so its retry is recognised
+            # (LUD-25); NULL for an invoice from before, never retried
+            self._add_column_if_missing(self._conn, "mints", "requested_msat", "INTEGER")
             self._conn.commit()
         return self._conn
 
@@ -220,10 +302,12 @@ class NoteStore:
         note_id: str | None,
         zap_request: str | None = None,
         username: str | None = None,
+        requested_msat: int | None = None,
     ) -> None:
-        """Record an invoice that becomes a note worth `amount_msat` once it
-        settles (see settle_mint). Only the payment hash and the invoice
-        itself (`pr`, for LUD-21 verify) are stored.
+        """Record an invoice for `requested_msat` that becomes a note worth
+        `amount_msat` - its quoted credit - once it settles (see
+        settle_mint). Only the payment hash and the invoice itself (`pr`,
+        for LUD-21 verify) are stored.
 
         `note_id` is hex(Q) of the note to credit, from the `cp1` (or a
         bearer note's hex `h`) a WALLET sent as the LUD-12 `comment`, or
@@ -245,9 +329,9 @@ class NoteStore:
             if note_id is not None and self._id_in_use(note_id):
                 raise ValueError("already in use")
             self.conn.execute(
-                "INSERT INTO mints (payment_hash, pr, amount_msat, note_id, zap_request, created_at, username)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (payment_hash, pr, amount_msat, note_id, zap_request, int(time.time()), username),
+                "INSERT INTO mints (payment_hash, pr, amount_msat, note_id, zap_request, created_at, username,"
+                " requested_msat) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (payment_hash, pr, amount_msat, note_id, zap_request, int(time.time()), username, requested_msat),
             )
 
     def _id_in_use(self, note_id: str) -> bool:
@@ -314,6 +398,43 @@ class NoteStore:
             "SELECT payment_hash, amount_msat FROM mints WHERE note_id = ? AND minted = 0", (note_id,)
         ).fetchone()
         return (row[0], row[1]) if row else None
+
+    def open_mint(self, note_id: str, now: int | None = None) -> OpenMint | None:
+        """The open mint invoice naming `note_id` - unpaid and unexpired -
+        or None: what a retried mint request is answered with (LUD-25)."""
+        now = int(time.time()) if now is None else now
+        row = self.conn.execute(
+            "SELECT payment_hash, pr, amount_msat, requested_msat FROM mints"
+            " WHERE note_id = ? AND minted = 0 AND created_at + ? > ?",
+            (note_id, MINT_INVOICE_EXPIRY_SECONDS, now),
+        ).fetchone()
+        return OpenMint(row[0], row[1], row[2], row[3]) if row else None
+
+    def note_state(self, note_id: str, now: int | None = None) -> NoteState:
+        """Where `note_id` stands (LUD-25's note states), a mint invoice's
+        output included: pending while its invoice is open, burned once it
+        expired unpaid. A paid one has its note on file. Callers settle a
+        paid invoice first (router._note_amount_by_id asks the funding
+        source), so an invoice reads as expired only once the node, too,
+        says it is unpaid."""
+        now = int(time.time()) if now is None else now
+        row = self.conn.execute(
+            "SELECT amount_msat, locked_at, spent, pending FROM notes WHERE id = ?", (note_id,)
+        ).fetchone()
+        if row is not None:
+            amount_msat, locked_at, spent, pending = row
+            if spent:
+                return NoteState("burned", 0, locked_at)
+            if pending:
+                return NoteState("pending", 0, locked_at)
+            return NoteState("outstanding", amount_msat, locked_at)
+        open_row = self.conn.execute(
+            "SELECT MAX(created_at + ? > ?) FROM mints WHERE note_id = ? AND minted = 0",
+            (MINT_INVOICE_EXPIRY_SECONDS, now, note_id),
+        ).fetchone()
+        if open_row is None or open_row[0] is None:
+            return NoteState("unknown")
+        return NoteState("pending") if open_row[0] else NoteState("burned")
 
     def mint_uses_comment(self, payment_hash: str) -> bool:
         """Whether the mint invoice `payment_hash` used LUD-25 comment
@@ -432,41 +553,32 @@ class NoteStore:
         row = self.conn.execute("SELECT pending FROM notes WHERE id = ? AND spent = 0", (note_id,)).fetchone()
         return bool(row and row[0])
 
-    def swap(
-        self,
-        burn_ids: list[str],
-        mint_note_ids: list[str],
-        mint_amounts: list[int],
-    ) -> None:
+    def swap(self, burn_ids: list[str], outputs: list[tuple[str, int]]) -> None:
         """Atomically burn every note in `burn_ids` and mint one fresh note
-        per (id, amount) in zip(mint_note_ids, mint_amounts). Per LUD-25,
-        `mint_note_ids` are output keys the WALLET itself generated and
-        disclosed (`p1`/`p2` on the callback) - this side never generates,
-        sees, or persists a spend, only registers a note under the Q it was
-        given. Raises ValueError - burning and
+        per (id, amount) in `outputs`, in order. Per LUD-25, the output ids
+        are keys the WALLET itself generated and disclosed (a swap's `p`) -
+        this side never generates, sees, or persists a spend, only registers
+        a note under the Q it was given. Raises ValueError - burning and
         minting nothing - if any burn id is unknown, already spent, or
         repeated (the second burn of a duplicate finds it spent by the
-        first). Raises OutputCollisionError if any mint id is repeated or
-        collides with an existing note (a WALLET generating a fresh note
-        each time should never hit this honestly), or names the note some
-        mint invoice will credit once paid: planted there, it would block
-        settle_mint's INSERT under the same key forever - bricking a paid
-        mint for the price of a dust note. Raises
-        PendingNoteError instead if any burn id is reserved by an
-        in-flight melt (see mark_pending): per the spec, that's a
-        distinct "pending" rejection, not a plain invalid/spent one.
+        first). Raises OutputCollisionError if any output is repeated or
+        collides with an existing note, or names the note some mint invoice
+        will credit once paid: planted there, it would block settle_mint's
+        INSERT under the same key forever - bricking a paid mint for the
+        price of a dust note. Raises PendingNoteError instead if any burn id
+        is reserved by an in-flight melt (see mark_pending): per the spec,
+        that's a distinct "pending" rejection.
 
         Also records this burn (see find_burn) keyed by the exact set of
         `burn_ids`, atomically alongside the burn/mint itself - LUD-25's
-        "Retrying a mutation" needs this to answer a retried rotate/split/
-        merge with the original result rather than "already spent", and
-        recording it in the same transaction means a crash between burning
-        the notes and recording the burn can never happen: either both
-        happened, or neither did."""
+        Retries need this to answer a retried swap with the original result
+        rather than "already in use", and recording it in the same
+        transaction means a crash between burning the notes and recording
+        the burn can never happen: either both happened, or neither did."""
         with self._lock:
             try:
                 with self.conn:
-                    self._swap_locked(burn_ids, mint_note_ids, mint_amounts)
+                    self._swap_locked(burn_ids, outputs)
             except sqlite3.Error as exc:
                 # exc's own text (raw sqlite3 error) is never handed back on
                 # the wire - see log_internal_error
@@ -476,14 +588,14 @@ class NoteStore:
         """LUD-26's internal transfer: atomically burn `burn_ids` and credit
         `amount_msat` to the next unused note of `username`'s share (see
         _claim_index), recording the burn with `username` so a retry is
-        recognised (burn_recipient). Returns the note credited. Raises as
-        swap does, and ValueError("unknown user") if `username` is not
+        recognised (find_burn). Returns the note credited. Raises as swap
+        does, and ValueError("unknown user") if `username` is not
         registered."""
         with self._lock:
             try:
                 with self.conn:
                     note_id, _ = self._claim_index(username, derive)
-                    self._swap_locked(burn_ids, [note_id], [amount_msat], to_username=username)
+                    self._swap_locked(burn_ids, [(note_id, amount_msat)], to_username=username)
                     return note_id
             except sqlite3.Error as exc:
                 raise ValueError(log_internal_error("Internal transfer failed", exc)) from exc
@@ -491,52 +603,50 @@ class NoteStore:
     def _swap_locked(
         self,
         burn_ids: list[str],
-        mint_note_ids: list[str],
-        mint_amounts: list[int],
+        outputs: list[tuple[str, int]],
         to_username: str | None = None,
     ) -> None:
         """swap's body, inside a transaction the caller holds the lock for."""
+        if not outputs:
+            raise ValueError("a swap mints at least one note")
         seen_burn_ids: set[str] = set()
         for note_id in burn_ids:
             if note_id in seen_burn_ids:
-                raise ValueError("Invalid or already spent k1.")
+                raise ValueError("the same note is spent twice")
             seen_burn_ids.add(note_id)
             row = self.conn.execute("SELECT pending FROM notes WHERE id = ? AND spent = 0", (note_id,)).fetchone()
             if row is None:
-                raise ValueError("Invalid or already spent k1.")
+                raise ValueError("already in use")
             if row[0]:
                 raise PendingNoteError("pending")
 
         seen_mint_ids: set[str] = set()
-        for note_id in mint_note_ids:
-            if self.conn.execute(
-                "SELECT 1 FROM mints WHERE note_id = ?",
-                (note_id,),
-            ).fetchone():
-                # the note some mint invoice will credit: as taken
-                # as one already on file, per LUD-25
-                raise OutputCollisionError(note_id)
-            if note_id in seen_mint_ids or self.conn.execute("SELECT 1 FROM notes WHERE id = ?", (note_id,)).fetchone():
+        for note_id, _ in outputs:
+            if note_id in seen_mint_ids or self._id_in_use(note_id):
+                # on file, or the note some mint invoice will credit: as
+                # taken as one already on file, per LUD-25
                 raise OutputCollisionError(note_id)
             seen_mint_ids.add(note_id)
 
         for note_id in burn_ids:
             self.conn.execute("UPDATE notes SET spent = 1 WHERE id = ?", (note_id,))
         locked_at = int(time.time())
-        for note_id, amount_msat in zip(mint_note_ids, mint_amounts):
+        for note_id, amount_msat in outputs:
             self.conn.execute(
                 "INSERT INTO notes (id, amount_msat, locked_at) VALUES (?, ?, ?)",
                 (note_id, amount_msat, locked_at),
             )
         self.conn.execute(
-            "INSERT INTO burns (burn_key, id, id2, amount1_msat, amount2_msat, to_username) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO burns (burn_key, id, id2, amount1_msat, amount2_msat, to_username, outputs)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 self._burn_key(burn_ids),
-                mint_note_ids[0],
-                mint_note_ids[1] if len(mint_note_ids) > 1 else None,
-                mint_amounts[0],
-                mint_amounts[1] if len(mint_amounts) > 1 else None,
+                outputs[0][0],
+                outputs[1][0] if len(outputs) > 1 else None,
+                outputs[0][1],
+                outputs[1][1] if len(outputs) > 1 else None,
                 to_username,
+                json.dumps([[note_id, amount_msat] for note_id, amount_msat in outputs]),
             ),
         )
 
@@ -549,40 +659,100 @@ class NoteStore:
         one up)."""
         return "|".join(sorted(note_ids))
 
-    def find_burn(self, note_ids: list[str]) -> tuple[str, str | None, int, int | None] | None:
-        """If `note_ids`, as a set, were burned together by one earlier
-        rotate/split/merge (see swap), returns the (id, id2, amount1_msat,
-        amount2_msat) that burn produced - everything router.py's LUD-25
-        retry handling (Retrying a mutation) needs to answer a retried
-        callback with the original result instead of "already spent".
-        None if this exact set of note_ids was never burned together as a
-        single swap - including when it only partially overlaps one, which
-        is a genuine conflict, not a replay, and must still fail normally."""
+    def find_burn(self, note_ids: list[str]) -> Burn | None:
+        """If `note_ids`, as a set, were burned together by one earlier swap
+        or internal transfer, what it minted (see Burn) - everything
+        router.py's LUD-25 retry handling needs to answer a retried request
+        with the original result instead of "already in use". None if this
+        exact set of note_ids was never burned together - including when it
+        only partially overlaps one, which is a genuine conflict, not a
+        replay, and must still fail normally."""
         row = self.conn.execute(
-            "SELECT id, id2, amount1_msat, amount2_msat FROM burns WHERE burn_key = ?", (self._burn_key(note_ids),)
+            "SELECT id, id2, amount1_msat, amount2_msat, to_username, outputs FROM burns WHERE burn_key = ?",
+            (self._burn_key(note_ids),),
         ).fetchone()
-        return tuple(row) if row else None
+        if row is None:
+            return None
+        note_id, note_id2, amount1_msat, amount2_msat, to_username, outputs_json = row
+        if outputs_json is not None:
+            outputs = [(str(i), int(a)) for i, a in json.loads(outputs_json)]
+        else:
+            # a burn from before swaps had at most two outputs
+            outputs = [(note_id, amount1_msat)]
+            if note_id2 is not None and amount2_msat is not None:
+                outputs.append((note_id2, amount2_msat))
+        return Burn(outputs, to_username)
 
-    def burn_recipient(self, note_ids: list[str]) -> str | None:
-        """The username an internal transfer of exactly `note_ids` credited
-        (see transfer_to_username), or None for any other burn or none."""
+    def record_melt(self, payment_hash: str, pr: str, note_id: str) -> str:
+        """Record a melt of `note_id` into `pr`, keyed by its payment_hash,
+        and return its LUD-21 verify token - for LUD-25's melt verify
+        (router.verify_invoice), which needs `pr` back long after the note
+        that funded it is burned and its own pending-melt bookkeeping
+        (mark_pending/finalize_melt) is gone. A melt into an invoice an
+        earlier melt failed to pay keeps that row, and gets a token of its
+        own: the failed melt's was revoked when its note was restored."""
+        with self._lock, self.conn:
+            self.conn.execute("INSERT OR IGNORE INTO melts (payment_hash, pr) VALUES (?, ?)", (payment_hash, pr))
+            return self._issue_token(payment_hash, "melt", note_id)
+
+    def _issue_token(self, payment_hash: str, kind: VerifyKind, note_id: str | None = None) -> str:
+        """An unguessable LUD-21 verify token for `payment_hash`: LUD-25
+        forbids deriving one from the invoice, which others may know.
+        Caller holds the lock and the transaction."""
+        token = secrets.token_hex(16)
+        self.conn.execute(
+            "INSERT INTO verify_tokens (token, payment_hash, kind, note_id) VALUES (?, ?, ?, ?)",
+            (token, payment_hash, kind, note_id),
+        )
+        return token
+
+    def mint_token(self, payment_hash: str) -> str:
+        """The verify token of the mint invoice `payment_hash`, issued the
+        first time it is asked for, so a retried mint request is answered
+        with the same one."""
+        with self._lock, self.conn:
+            row = self.conn.execute(
+                "SELECT token FROM verify_tokens WHERE payment_hash = ? AND kind = 'mint'", (payment_hash,)
+            ).fetchone()
+            return row[0] if row else self._issue_token(payment_hash, "mint")
+
+    def verify_token(self, token: str) -> tuple[str, VerifyKind] | None:
+        """(payment_hash, kind) a verify token was handed out for, or None."""
         row = self.conn.execute(
-            "SELECT to_username FROM burns WHERE burn_key = ?", (self._burn_key(note_ids),)
+            "SELECT payment_hash, kind FROM verify_tokens WHERE token = ?", (token.lower(),)
+        ).fetchone()
+        return (row[0], row[1]) if row else None
+
+    def accepted_melt(self, note_id: str, pr: str) -> str | None:
+        """The verify token of the melt of `note_id` into `pr` this mint
+        accepted, while that melt stands: in flight, or settled and the note
+        burned by it - a melt into this mint's own address fee invoice
+        included. None once its payment failed and the note was restored,
+        or if there never was one. LUD-25 answers a retry with the original
+        OK, the same `verify` included."""
+        row = self.conn.execute(
+            "SELECT t.token FROM verify_tokens t"
+            " JOIN notes n ON n.id = t.note_id"
+            " LEFT JOIN melts m ON t.kind = 'melt' AND m.payment_hash = t.payment_hash"
+            " LEFT JOIN address_fees f ON t.kind = 'address_fee' AND f.payment_hash = t.payment_hash"
+            " WHERE t.note_id = ? AND t.kind IN ('melt', 'address_fee')"
+            " AND lower(trim(COALESCE(m.pr, f.pr))) = lower(trim(?))"
+            " AND ((n.pending = 1 AND n.spent = 0 AND n.pending_payment_hash = t.payment_hash)"
+            "      OR (n.spent = 1 AND (m.settled = 1 OR f.paid = 1)))",
+            (note_id, pr),
         ).fetchone()
         return row[0] if row else None
 
-    def record_melt(self, payment_hash: str, pr: str) -> None:
-        """Record which invoice a melt is paying into, keyed by its
-        payment_hash - for LUD-25's melt verify (router.verify_invoice),
-        which needs `pr` back long after the note(s) that funded it are
-        burned and their own pending-melt bookkeeping (mark_pending/
-        finalize_melt) is gone. Written unconditionally, the same way a
-        mint invoice's `pr` is always stored regardless of VERIFY_ENABLED -
-        recording is cheap and lets the endpoint simply serve whatever was
-        recorded while the setting is on (and 404 everything when off,
-        see router.verify_invoice)."""
-        with self._lock, self.conn:
-            self.conn.execute("INSERT OR IGNORE INTO melts (payment_hash, pr) VALUES (?, ?)", (payment_hash, pr))
+    def melt_pending(self, payment_hash: str) -> bool:
+        """Whether a melt paying `payment_hash` still holds notes reserved:
+        its payment is in flight."""
+        return (
+            self.conn.execute(
+                "SELECT 1 FROM notes WHERE pending = 1 AND spent = 0 AND pending_payment_hash = ?",
+                (payment_hash,),
+            ).fetchone()
+            is not None
+        )
 
     def melt_pr(self, payment_hash: str) -> str | None:
         """The invoice a melt paid into (LUD-25 verify's `pr` field), or
@@ -631,9 +801,19 @@ class NoteStore:
             for note_id in note_ids:
                 row = self.conn.execute("SELECT pending FROM notes WHERE id = ? AND spent = 0", (note_id,)).fetchone()
                 if row is None:
-                    raise ValueError("Invalid or already spent k1.")
+                    raise ValueError("already in use")
                 if row[0]:
                     raise PendingNoteError("pending")
+            # payments are keyed by hash: an invoice another melt is paying,
+            # or paid, is refused here, atomically with the reservation -
+            # that melt's payment would settle this one for free. Once it
+            # failed and restored its notes, it may be melted into again
+            if self.conn.execute(
+                "SELECT 1 FROM notes WHERE pending = 1 AND spent = 0 AND pending_payment_hash = ?"
+                " UNION SELECT 1 FROM melts WHERE payment_hash = ? AND settled = 1",
+                (payment_hash, payment_hash),
+            ).fetchone():
+                raise InvoiceUsedError()
             for note_id in note_ids:
                 self.conn.execute(
                     "UPDATE notes SET pending = 1, pending_payment_hash = ? WHERE id = ?", (payment_hash, note_id)
@@ -656,8 +836,25 @@ class NoteStore:
         - the notes were never burned, so this just clears the reservation,
         leaving them outstanding again."""
         with self._lock, self.conn:
+            hashes = set()
             for note_id in note_ids:
+                row = self.conn.execute(
+                    "SELECT pending_payment_hash FROM notes WHERE id = ? AND pending = 1 AND spent = 0", (note_id,)
+                ).fetchone()
+                if row is not None and row[0] is not None:
+                    hashes.add(row[0])
                 self.conn.execute("UPDATE notes SET pending = 0, pending_payment_hash = NULL WHERE id = ?", (note_id,))
+            # the failed melt's verify answers "Not found" from now on, and a
+            # melt of the same note into the same pr is a new one, with a
+            # token of its own (LUD-25)
+            for payment_hash in hashes:
+                if not self.conn.execute(
+                    "SELECT 1 FROM notes WHERE pending = 1 AND spent = 0 AND pending_payment_hash = ?",
+                    (payment_hash,),
+                ).fetchone():
+                    self.conn.execute(
+                        "DELETE FROM verify_tokens WHERE payment_hash = ? AND kind = 'melt'", (payment_hash,)
+                    )
 
     def pending_melts(self) -> dict[str, list[str]]:
         """Every note currently reserved by an in-flight melt (see
@@ -690,9 +887,10 @@ class NoteStore:
         (see nostr_pubkey/router.get_nip05) - a WALLET-supplied npub,
         decoded, orthogonal to cx1."""
         with self._lock, self.conn:
+            # LUD-26 answers a used share before a taken username
+            self._accept_key(xp_hex)
             if self._username_taken(username):
                 raise ValueError("already registered")
-            self._accept_key(xp_hex)
             self.conn.execute(
                 "INSERT INTO usernames (username, cx1, nostr_pubkey, next_index) VALUES (?, ?, ?, 0)",
                 (username, cx1_hex, nostr_pubkey_hex),
@@ -734,9 +932,9 @@ class NoteStore:
         captured proof never applies again even if the invoice lapses. The
         caller has already checked the proof."""
         with self._lock, self.conn:
+            self._accept_key(xp_hex)
             if self._username_taken(username):
                 raise ValueError("already registered")
-            self._accept_key(xp_hex)
             self.conn.execute(
                 "INSERT INTO address_fees (payment_hash, pr, username, cx1, nostr_pubkey, amount_msat,"
                 " created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -811,21 +1009,22 @@ class NoteStore:
         )
         return username, True
 
-    def pay_address_fee_with_notes(self, burn_ids: list[str], payment_hash: str, total_msat: int) -> str:
+    def pay_address_fee_with_notes(self, burn_ids: list[str], payment_hash: str, paid_msat: int) -> tuple[str, str]:
         """Pays the address fee invoice `payment_hash` with notes this mint
-        issued (LUD-26 lets a WALLET melt one into it): burns `burn_ids`,
-        worth `total_msat`, and registers the held username, all in one
-        transaction, nothing routed. The invoice must be unpaid, unexpired
-        and for exactly `total_msat`, and the username still free to
+        issued (LUD-26 lets a WALLET melt one into it): burns `burn_ids` and
+        registers the held username, all in one transaction, nothing routed.
+        The invoice must be unpaid, unexpired and for exactly `paid_msat`,
+        what the melt pays of the notes' value (the router checks it is
+        within LUD-25's melt bounds), and the username still free to
         register - otherwise ValueError, burning nothing. Raises as swap
         does for a burn id that is unknown, spent, repeated or pending.
-        Returns the username registered."""
+        Returns the username registered and the melt's verify token."""
         with self._lock, self.conn:
             if (
                 self.conn.execute(
                     "SELECT 1 FROM address_fees WHERE payment_hash = ? AND paid = 0 AND expires_at > ?"
                     " AND amount_msat = ?",
-                    (payment_hash, int(time.time()), total_msat),
+                    (payment_hash, int(time.time()), paid_msat),
                 ).fetchone()
                 is None
             ):
@@ -833,11 +1032,11 @@ class NoteStore:
             seen: set[str] = set()
             for note_id in burn_ids:
                 if note_id in seen:
-                    raise ValueError("Invalid or already spent k1.")
+                    raise ValueError("the same note is spent twice")
                 seen.add(note_id)
                 row = self.conn.execute("SELECT pending FROM notes WHERE id = ? AND spent = 0", (note_id,)).fetchone()
                 if row is None:
-                    raise ValueError("Invalid or already spent k1.")
+                    raise ValueError("already in use")
                 if row[0]:
                     raise PendingNoteError("pending")
             settled = self._settle_address_fee(payment_hash)
@@ -847,7 +1046,35 @@ class NoteStore:
                 raise ValueError("already registered")
             for note_id in burn_ids:
                 self.conn.execute("UPDATE notes SET spent = 1 WHERE id = ?", (note_id,))
-            return settled[0]
+            # a melt names one note: the token its retry finds
+            token = self._issue_token(payment_hash, "address_fee", burn_ids[0] if len(burn_ids) == 1 else None)
+            return settled[0], token
+
+    def registration_of(self, cx1_hex: str, now: int | None = None) -> tuple[str, str | None] | None:
+        """The username the share `cx1_hex` (as on file: hex(chain_code ||
+        P)) is registered under, with None, or held for with its address
+        fee invoice still unpaid and unexpired, with that invoice - or None
+        if neither (LUD-26's retry and check compare a cx1 decoded)."""
+        now = int(time.time()) if now is None else now
+        row = self.conn.execute("SELECT username FROM usernames WHERE cx1 = ?", (cx1_hex,)).fetchone()
+        if row is not None:
+            return row[0], None
+        row = self.conn.execute(
+            "SELECT username, pr FROM address_fees WHERE cx1 = ? AND paid = 0 AND expires_at > ?",
+            (cx1_hex, now),
+        ).fetchone()
+        return (row[0], row[1]) if row else None
+
+    def key_accepted(self, xp_hex: str) -> bool:
+        """Whether this mint ever accepted a share with this x(P), a hold
+        released unpaid included (LUD-26's "cx1 already used")."""
+        return self.conn.execute("SELECT 1 FROM accepted_keys WHERE xp = ?", (xp_hex,)).fetchone() is not None
+
+    def list_shares(self) -> list[tuple[str, int]]:
+        """(cx1 hex, next_index) of every registered username's share: what
+        LUD-26's refusal of a mint comment naming a share's next keys
+        derives them from."""
+        return [(row[0], row[1]) for row in self.conn.execute("SELECT cx1, next_index FROM usernames")]
 
     def update_username(self, username: str, cx1_hex: str, xp_hex: str) -> None:
         """Moves a registered `username` to a new share without ever freeing

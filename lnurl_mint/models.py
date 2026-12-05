@@ -3,10 +3,31 @@ from typing import Literal
 from pydantic import BaseModel
 
 
+class LnurlcashFees(BaseModel):
+    """LUD-25's `lnurlcash.fees`: a mint of `amount` msat credits amount -
+    base_msat - floor(amount * ppm / 1e6). The same on the mint payRequest,
+    every Lightning Address and every note's withdrawRequest."""
+
+    base_msat: int
+    ppm: int
+
+
+class LnurlcashPay(BaseModel):
+    """LUD-25's `lnurlcash` object on a payRequest (luds 3751008): every
+    field LUD-25 and LUD-26 add to another LUD's response lives in it.
+    `withdrawLink` is the raw (LUD-17) URL of this mint's withdrawRequest
+    endpoint; `mintPubkey` the key every note's certificate is signed with,
+    omitted only while the funding source is unreachable."""
+
+    withdrawLink: str
+    mintPubkey: str | None = None
+    fees: LnurlcashFees
+
+
 class LnurlPayResponse(BaseModel):
-    """LUD-06 payRequest, extended with lnurlcash's `withdrawLink` - the raw
-    (LUD-17) URL of the withdrawRequest endpoint that will recognize this
-    mint's payment preimages as bearer notes.
+    """LUD-06 payRequest, extended with LUD-25's `lnurlcash` object (see
+    LnurlcashPay). A payRequest with `lnurlcash` and a `commentAllowed` of at
+    least 64 is a mint payRequest.
 
     `commentAllowed` (LUD-12) advertises room for LUD-25's comment
     protection: a WALLET attaches `comment=hex(sha256(secret))`, a bare
@@ -30,10 +51,17 @@ class LnurlPayResponse(BaseModel):
     minSendable: int
     maxSendable: int
     metadata: str
-    withdrawLink: str
     commentAllowed: int | None = 64
+    lnurlcash: LnurlcashPay
     allowsNostr: bool | None = None
     nostrPubkey: str | None = None
+
+
+class LnurlcashCredit(BaseModel):
+    """LUD-25's quote on a mint invoice: what the note will be worth once
+    the invoice is paid, in msat - exactly what this mint credits."""
+
+    credit: int
 
 
 class LnurlPayActionResponse(BaseModel):
@@ -57,6 +85,7 @@ class LnurlPayActionResponse(BaseModel):
     routes: list = []
     verify: str | None = None
     disposable: bool = False
+    lnurlcash: LnurlcashCredit
 
 
 class LnurlPayVerifyResponse(BaseModel):
@@ -80,10 +109,23 @@ class LnurlPayVerifyResponse(BaseModel):
     pr: str
 
 
+class LnurlcashNote(BaseModel):
+    """LUD-25's `lnurlcash` object on a note's withdrawRequest: carrying it
+    is what makes a withdrawRequest a note rather than a plain LUD-03
+    voucher. `c` is the note's `cs1` certificate, present while it is
+    outstanding - a pending or burned note gets none."""
+
+    mintPubkey: str
+    fees: LnurlcashFees
+    c: str | None = None
+
+
 class LnurlWithdrawResponse(BaseModel):
-    """LUD-03 withdrawRequest for a single bearer note - min equals max
-    equals the note's value, which is how a wallet reads a note's worth
-    (this GET is informational and never burns anything).
+    """LUD-03 withdrawRequest for a single bearer note - maxWithdrawable is
+    the note's value (0 once burned or pending) and minWithdrawable that
+    value rounded down to whole satoshis, so a wallet invoicing only in
+    whole sats can still melt a note with a msat remainder (luds b071263).
+    This GET is informational and never burns anything.
 
     `k1` is optional (unlike plain LUD-03) to support LUD-25's "Checking a
     note without exposing it": when the note was looked up by `p` rather
@@ -92,13 +134,7 @@ class LnurlWithdrawResponse(BaseModel):
     LnurlErrorResponseHandler's response_model_exclude_none) rather than
     sent as null, exactly the shape the spec says to use.
 
-    `mintPubkey` (LUD-25 Offline verification, optional) is this mint's
-    signing key - omitted entirely if no funding source is configured
-    (see signing.mint_pubkey).
-
-    `c` (Offline verification, optional) is a ready-made `cs1` certificate
-    for the note, whether looked up by a spend (`k1`) or by `p` - see
-    router.get_withdraw. Omitted if signing isn't available right now."""
+    `payLink` (LUD-19) is the mint payRequest, which LUD-25 requires."""
 
     tag: Literal["withdrawRequest"] = "withdrawRequest"
     callback: str
@@ -106,8 +142,8 @@ class LnurlWithdrawResponse(BaseModel):
     minWithdrawable: int
     maxWithdrawable: int
     defaultDescription: str = ""
-    mintPubkey: str | None = None
-    c: str | None = None
+    payLink: str
+    lnurlcash: LnurlcashNote
 
 
 class LnurlMintAddressResponse(BaseModel):
@@ -166,20 +202,24 @@ class LnurlMintAddressResponse(BaseModel):
 
 
 class WithdrawSuccessResponse(BaseModel):
-    """LUD-03 success response, extended per LUD-25 (see
-    router.get_withdraw_callback for the full melt/rotate/split/merge
-    semantics). `pr`/`verify` echo a melt's invoice and its LUD-21-style
-    settlement-proof URL, present only when VERIFY_ENABLED. `c`/`c2`
-    are this mint's Offline-verification certificates over a rotate/split/
-    merge's `p1`/`p2` (see signing.sign_note) - `c2` only for a split,
-    both omitted if no funding source is configured. None fields are
-    excluded on the wire."""
+    """LUD-03 success response, extended per LUD-25: a melt's carries the
+    `pr` it pays and LUD-21's `verify`, the same on every retry; a swap's
+    carries `c`, this mint's Offline-verification certificate for every
+    `p`, in the order of the request (see router.post_withdraw_callback).
+    None fields are excluded on the wire."""
 
     status: Literal["OK"] = "OK"
-    c: str | None = None
-    c2: str | None = None
+    c: list[str] | None = None
     pr: str | None = None
     verify: str | None = None
+
+
+class CheckCx1Response(BaseModel):
+    """LUD-26's check (GET /.well-known/lnurlp/mint?cx1=): the username a
+    share is registered or held under."""
+
+    status: Literal["OK"] = "OK"
+    username: str
 
 
 class RegisterUsernameResponse(BaseModel):
@@ -198,9 +238,9 @@ class RegisterUsernameResponse(BaseModel):
 
 
 class InternalTransferResponse(BaseModel):
-    """LUD-26's internal transfer (router.get_pay_callback_for_username with
-    a `k1`): the note was burned and its full value credited to the payee's
-    share. A bare success marker - the payer learns nothing of the note it
+    """LUD-26's internal transfer (router.post_internal_transfer, a POST to
+    a Lightning Address's callback): the note was burned and its full value
+    credited to the payee's share. A bare success marker - the payer learns nothing of the note it
     landed on."""
 
     status: Literal["OK"] = "OK"

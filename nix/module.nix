@@ -44,12 +44,10 @@ in
       type = types.bool;
       default = true;
       description = ''
-        VERIFY_ENABLED (LUD-21): serve /verify/{payment_hash} and advertise
-        it in /p/cb and melt responses, so wallets without their own node can
-        poll settlement. Note the settled mint response's preimage IS the
-        bearer note's spend secret, served to any holder of the payment hash
-        (which travels inside the invoice) - see the README's "The observer
-        race, plainly". false disables the endpoint entirely (404).
+        VERIFY_ENABLED (LUD-21): hand out an unguessable verify URL with
+        every mint invoice, so wallets without their own node can poll
+        settlement. false makes every mint token answer Not found. A melt's
+        verify is LUD-25's own and always on.
       '';
     };
 
@@ -64,8 +62,8 @@ in
         default = null;
         description = ''
           FUNDINGSOURCE_BACKEND: the Lightning node implementation funding
-          this mint. null leaves minting/melting/offline-verification
-          unavailable (rotate/split/merge still work). The credential goes
+          this mint. null leaves minting, melting and every note's
+          certificate unavailable, so notes cannot be described or swapped. The credential goes
           in environmentFiles (FUNDINGSOURCE_MACAROON / FUNDINGSOURCE_RUNE),
           never in the nix store - scope it as the README documents.
         '';

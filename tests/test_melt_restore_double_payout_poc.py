@@ -76,7 +76,7 @@ class HodlNode:
         self.pending_hodl: list[str] = []  # raised against, but destined to settle (or clear) late
         self.is_payment_complete_calls = 0
 
-    async def create_invoice(self, amount_msat, config, memo=""):
+    async def create_invoice(self, amount_msat, config, memo="", description_for_hash=None, expiry_secs=None):
         preimage = urandom(32)
         self.last_preimage = preimage
         ph = sha256(preimage).hexdigest()
@@ -89,7 +89,7 @@ class HodlNode:
     async def invoice_preimage(self, ph, config):
         return self.preimages.get(ph) if ph in self.settled else None
 
-    async def pay_invoice(self, invoice, config, fee_limit_msat):
+    async def pay_invoice(self, invoice, config, fee_limit_msat, amount_msat=None):
         if self.pay_mode == "ambiguous":
             # lnd: stream ends without terminal status -> ValueError.
             # Reality: the HTLC stays in flight.
@@ -162,19 +162,19 @@ def test_variant_a_ambiguous_failure_leaves_the_note_pending_not_restored(hodl_c
     k1 = mint_note(hodl_client, hodl)
 
     hodl.pay_mode = "ambiguous"
-    res = hodl_client.get(f"/w/cb?k1={k1}&pr={fake_invoice(VALUE)}")
-    assert res.json() == {"status": "OK"}  # per spec, OK before the payment attempt
+    res = hodl_client.get("/w/cb", params={"k1": k1, "pr": fake_invoice(VALUE)})
+    assert res.json()["status"] == "OK"  # per spec, OK before the payment attempt
     assert hodl.is_payment_complete_calls == 1  # confirmation consulted...
     assert outstanding(k1) == VALUE  # ...still outstanding, but frozen:
     _, h = fresh_secret()
-    assert hodl_client.get(f"/w/cb?k1={k1}&p1={h}").json() == {"status": "ERROR", "reason": "pending"}
+    assert hodl_client.post("/w/cb", data={"k1": k1, "p": h}).json() == {"status": "ERROR", "reason": "pending"}
 
     hodl.settle_hodl_payments()  # reality: funds leave the node now
 
     # the note is NOT auto-recovered just because reality caught up (S3: no
     # reconcile loop yet) - but critically, it can never be spent twice:
     hodl.pay_mode = "ok"
-    res = hodl_client.get(f"/w/cb?k1={k1}&pr={fake_invoice(VALUE)}")
+    res = hodl_client.get("/w/cb", params={"k1": k1, "pr": fake_invoice(VALUE)})
     assert res.json() == {"status": "ERROR", "reason": "pending"}
 
     # exactly one payout ever left the node for this one note
@@ -189,17 +189,17 @@ def test_variant_b_payment_failed_is_still_confirmed_before_restoring(hodl_clien
     k1 = mint_note(hodl_client, hodl)
 
     hodl.pay_mode = "failed"
-    res = hodl_client.get(f"/w/cb?k1={k1}&pr={fake_invoice(VALUE)}")
-    assert res.json() == {"status": "OK"}
+    res = hodl_client.get("/w/cb", params={"k1": k1, "pr": fake_invoice(VALUE)})
+    assert res.json()["status"] == "OK"
     assert hodl.is_payment_complete_calls == 1  # confirmation is no longer skipped
     assert outstanding(k1) == VALUE  # still outstanding, but frozen:
     _, h = fresh_secret()
-    assert hodl_client.get(f"/w/cb?k1={k1}&p1={h}").json() == {"status": "ERROR", "reason": "pending"}
+    assert hodl_client.post("/w/cb", data={"k1": k1, "p": h}).json() == {"status": "ERROR", "reason": "pending"}
 
     hodl.settle_hodl_payments()  # the "definitively failed" payment settles late
 
     hodl.pay_mode = "ok"
-    res = hodl_client.get(f"/w/cb?k1={k1}&pr={fake_invoice(VALUE)}")
+    res = hodl_client.get("/w/cb", params={"k1": k1, "pr": fake_invoice(VALUE)})
     assert res.json() == {"status": "ERROR", "reason": "pending"}
 
     assert len(hodl.paid_out) == 1
@@ -212,13 +212,13 @@ def test_control_benign_failure_restores_and_retry_pays_exactly_once(hodl_client
     k1 = mint_note(hodl_client, hodl)
 
     hodl.pay_mode = "benign_failed"
-    res = hodl_client.get(f"/w/cb?k1={k1}&pr={fake_invoice(VALUE)}")
-    assert res.json() == {"status": "OK"}
+    res = hodl_client.get("/w/cb", params={"k1": k1, "pr": fake_invoice(VALUE)})
+    assert res.json()["status"] == "OK"
     assert outstanding(k1) == VALUE  # restored - correct for a benign failure
 
     hodl.pay_mode = "ok"
-    res = hodl_client.get(f"/w/cb?k1={k1}&pr={fake_invoice(VALUE)}")
-    assert res.json() == {"status": "OK"}
+    res = hodl_client.get("/w/cb", params={"k1": k1, "pr": fake_invoice(VALUE)})
+    assert res.json()["status"] == "OK"
     assert outstanding(k1) is None
 
     assert len(hodl.paid_out) == 1  # exactly one payout for one note

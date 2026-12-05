@@ -4,7 +4,6 @@ by melting a note here - and released if it expires unpaid. Advertised as
 the third `Mint fees` value on the mint's own payRequest."""
 
 import asyncio
-import json
 import os
 from hashlib import sha256
 
@@ -15,7 +14,7 @@ from fastapi.testclient import TestClient
 from lnurl_mint import router as router_module
 from lnurl_mint.config import Settings, settings
 from lnurl_mint.db import notes
-from tests.conftest import FakeNode, address_proof, fake_invoice, fresh_username, k1_id, make_share
+from tests.conftest import FakeNode, address_proof, fake_invoice, fresh_username, k1_id, make_share, verify_path
 
 FEE = 21_000
 
@@ -34,12 +33,6 @@ def _register(client: TestClient, username: str) -> dict:
 
 def _hash(pr: str) -> str:
     return bolt11.decode(pr).payment_hash
-
-
-def _fees_entry(client: TestClient, username: str) -> str | None:
-    metadata = json.loads(client.get(f"/.well-known/lnurlp/{username}").json()["metadata"])
-    entries = [text for kind, text in metadata if kind == "text/plain" and text.startswith("Mint fees: ")]
-    return entries[0] if entries else None
 
 
 def _published(client: TestClient, username: str) -> bool:
@@ -66,36 +59,39 @@ def test_address_fee_is_never_negative():
 # ---- advertising ----
 
 
-def test_mint_payrequest_advertises_the_address_fee_as_a_third_value(client: TestClient, address_fee, monkeypatch):
+def test_the_address_fee_is_never_advertised(client: TestClient, node: FakeNode, address_fee, monkeypatch):
+    """LUD-26 (luds 67fbf61): no fee is advertised in advance - the
+    registration's pr is the quote. The mint's own payRequest and a
+    registered address carry LUD-25's mint fees alone."""
     monkeypatch.setattr(settings, "base_fee_msat", 1000)
     monkeypatch.setattr(settings, "fee_ppm", 10)
-    assert _fees_entry(client, "mint") == f"Mint fees: 1000,10,{FEE}"
-    assert _fees_entry(client, "_") == f"Mint fees: 1000,10,{FEE}"
-
-
-def test_an_address_fee_alone_is_still_advertised(client: TestClient, address_fee):
-    assert _fees_entry(client, "mint") == f"Mint fees: 0,0,{FEE}"
-
-
-def test_a_registered_address_carries_no_address_fee(client: TestClient, node: FakeNode, address_fee, monkeypatch):
-    """Only the mint's own payRequest - a registered address only mints."""
     name = fresh_username("adv")
     resp = _register(client, name)
     node.settled.add(_hash(resp["pr"]))
     asyncio.run(router_module.settle_polled_mints())
-    assert _fees_entry(client, name) is None
-    monkeypatch.setattr(settings, "base_fee_msat", 1000)
-    assert _fees_entry(client, name) == "Mint fees: 1000,0"
-
-
-def test_no_address_fee_while_registration_is_off(client: TestClient, address_fee, monkeypatch):
-    monkeypatch.setattr(settings, "username_registration_enabled", False)
-    assert _fees_entry(client, "mint") is None
+    for address in ("mint", "_", name):
+        data = client.get(f"/.well-known/lnurlp/{address}").json()
+        assert data["lnurlcash"]["fees"] == {"base_msat": 1000, "ppm": 10}, address
+        assert str(FEE) not in data["metadata"] and "Mint fees" not in data["metadata"]
 
 
 def test_without_an_address_fee_registering_stays_free(client: TestClient):
     assert _register(client, fresh_username("free")) == {"status": "OK"}
-    assert _fees_entry(client, "mint") is None
+
+
+def test_the_same_registration_again_answers_the_same_pr(client: TestClient, address_fee):
+    """LUD-26: a POST for a username held for this cx1 is a retry, answered
+    with the same pr while held."""
+    name = fresh_username("retry")
+    p, cx1 = make_share()
+    form = {"cx1": cx1, "sig": address_proof(p, "register", name, cx1)}
+    first = client.post(f"/.well-known/lnurlp/{name}", data=form).json()
+    assert client.post(f"/.well-known/lnurlp/{name}", data=form).json() == first
+    # held for it: the check finds it, a PUT or DELETE does not
+    assert client.get("/.well-known/lnurlp/mint", params={"cx1": cx1}).json() == {"status": "OK", "username": name}
+    assert client.request("DELETE", f"/.well-known/lnurlp/{name}", data={"sig": "00"}).json()["reason"] == (
+        "unknown user"
+    )
 
 
 # ---- holding and settling ----
@@ -123,9 +119,10 @@ def test_the_fee_invoice_and_its_hold_expire_in_an_hour(client: TestClient, node
     assert notes.address_fee(payment_hash)[3] == decoded.date + 3600
 
 
-def test_a_mint_invoice_keeps_the_backend_default_expiry(client: TestClient, node: FakeNode, mint_note):
+def test_a_mint_invoice_expires_in_an_hour_too(client: TestClient, node: FakeNode, mint_note):
+    """LUD-25: an open mint invoice holds its Q pending, so it is short-lived."""
     mint_note(5000)
-    assert node.expiries[sha256(node.last_preimage).hexdigest()] is None
+    assert node.expiries[sha256(node.last_preimage).hexdigest()] == 3600
 
 
 def test_paying_the_fee_registers_the_username(client: TestClient, node: FakeNode, address_fee):
@@ -202,17 +199,6 @@ def test_an_update_charges_no_address_fee(client: TestClient, node: FakeNode, ad
     assert moved == {"status": "OK"}
 
 
-def test_verify_reports_an_address_fee(client: TestClient, node: FakeNode, address_fee, monkeypatch):
-    monkeypatch.setattr(settings, "verify_enabled", True)
-    resp = _register(client, fresh_username("ver"))
-    payment_hash = _hash(resp["pr"])
-    assert client.get(f"/verify/{payment_hash}").json() == {"status": "OK", "settled": False, "pr": resp["pr"]}
-    node.settled.add(payment_hash)
-    data = client.get(f"/verify/{payment_hash}").json()
-    assert data["settled"] is True
-    assert sha256(bytes.fromhex(data["preimage"])).hexdigest() == payment_hash
-
-
 # ---- melting a note into the fee ----
 
 
@@ -222,13 +208,19 @@ def test_melting_a_note_into_the_fee_registers_without_routing(
     name = fresh_username("melt")
     resp = _register(client, name)
     k1 = mint_note(FEE)
-    assert client.get(f"/w/cb?k1={k1}&pr={resp['pr']}").json() == {"status": "OK"}
+    first = client.get("/w/cb", params={"k1": k1, "pr": resp["pr"]}).json()
+    assert first["status"] == "OK" and first["pr"] == resp["pr"]
     assert node.paid == []
     assert notes.note_spent(k1_id(k1))
     assert notes.username_branch(name) is not None
+    # its answer is a melt's: a retry gets the same, and its verify is settled
+    assert client.get("/w/cb", params={"k1": k1, "pr": resp["pr"]}).json() == first
+    node.settled.add(_hash(resp["pr"]))
+    verify = client.get(verify_path(first["verify"])).json()
+    assert verify["settled"] is True
     # paid: a second note melted into it is refused, and survives
     other = mint_note(FEE)
-    assert client.get(f"/w/cb?k1={other}&pr={resp['pr']}").json()["status"] == "ERROR"
+    assert client.get("/w/cb", params={"k1": other, "pr": resp["pr"]}).json()["status"] == "ERROR"
     assert notes.note_amount(k1_id(other)) == FEE
 
 
@@ -238,7 +230,7 @@ def test_melting_into_an_expired_fee_burns_nothing(client: TestClient, node: Fak
     with notes._lock, notes.conn:
         notes.conn.execute("UPDATE address_fees SET expires_at = 1 WHERE payment_hash = ?", (_hash(resp["pr"]),))
     k1 = mint_note(FEE)
-    data = client.get(f"/w/cb?k1={k1}&pr={resp['pr']}").json()
+    data = client.get("/w/cb", params={"k1": k1, "pr": resp["pr"]}).json()
     assert data == {"status": "ERROR", "reason": "This address fee invoice is no longer payable."}
     assert notes.note_amount(k1_id(k1)) == FEE
     assert notes.username_branch(name) is None
@@ -262,7 +254,10 @@ def test_melting_into_a_fee_whose_username_was_taken_burns_nothing(
             "UPDATE address_fees SET expires_at = 4102444800 WHERE payment_hash = ?", (_hash(first["pr"]),)
         )
     k1 = mint_note(FEE)
-    assert client.get(f"/w/cb?k1={k1}&pr={first['pr']}").json() == {"status": "ERROR", "reason": "already registered"}
+    assert client.get("/w/cb", params={"k1": k1, "pr": first["pr"]}).json() == {
+        "status": "ERROR",
+        "reason": "already registered",
+    }
     assert notes.note_amount(k1_id(k1)) == FEE
     assert notes.address_fee(_hash(first["pr"]))[4] is False  # rolled back with it
 
@@ -270,8 +265,18 @@ def test_melting_into_a_fee_whose_username_was_taken_burns_nothing(
 def test_melting_a_wrong_amount_into_the_fee_is_refused(client: TestClient, node: FakeNode, mint_note, address_fee):
     resp = _register(client, fresh_username("amt"))
     k1 = mint_note(FEE + 1000)
-    assert client.get(f"/w/cb?k1={k1}&pr={resp['pr']}").json()["status"] == "ERROR"
+    assert client.get("/w/cb", params={"k1": k1, "pr": resp["pr"]}).json()["status"] == "ERROR"
     assert notes.note_amount(k1_id(k1)) == FEE + 1000
+
+
+def test_a_note_with_a_msat_remainder_melts_into_the_fee(client: TestClient, node: FakeNode, mint_note, address_fee):
+    """The fee invoice is within the note's melt bounds: this mint keeps
+    what it leaves (luds b071263)."""
+    name = fresh_username("rest")
+    resp = _register(client, name)
+    k1 = mint_note(FEE + 500)
+    assert client.get("/w/cb", params={"k1": k1, "pr": resp["pr"]}).json()["status"] == "OK"
+    assert notes.note_spent(k1_id(k1)) and notes.username_branch(name) is not None
 
 
 def test_a_forged_invoice_under_the_fee_hash_is_never_paid(client: TestClient, node: FakeNode, mint_note, address_fee):
@@ -281,7 +286,7 @@ def test_a_forged_invoice_under_the_fee_hash_is_never_paid(client: TestClient, n
     resp = _register(client, name)
     forged = fake_invoice(FEE, _hash(resp["pr"]))
     k1 = mint_note(FEE)
-    assert client.get(f"/w/cb?k1={k1}&pr={forged}").json()["status"] == "ERROR"
+    assert client.get("/w/cb", params={"k1": k1, "pr": forged}).json()["status"] == "ERROR"
     assert node.paid == []
     assert notes.note_amount(k1_id(k1)) == FEE
     assert notes.username_branch(name) is None

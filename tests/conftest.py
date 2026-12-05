@@ -39,6 +39,7 @@ import threading
 import time
 from hashlib import sha256
 from os import urandom
+from urllib.parse import urlencode
 
 import bolt11
 import lnurlcashkernel
@@ -126,7 +127,7 @@ def ck1_for(key: PrivateKey, domain: str = "testserver") -> str:
     return lnurlcashkernel.encode_ck1(lnurlcashkernel.Spend(0, 0xFFFFFFFF, None, None, (sig,), key=q))
 
 
-def fake_invoice(amount_msat: int, payment_hash: str | None = None, expiry_secs: int | None = None) -> str:
+def fake_invoice(amount_msat: int | None, payment_hash: str | None = None, expiry_secs: int | None = None) -> str:
     """A syntactically-valid (but unpayable) BOLT11 invoice, for faking the
     node without needing a real one."""
     tags = Tags()
@@ -176,6 +177,7 @@ class FakeNode:
         # assert on router._melt_fee_limit_msat's output without
         # duplicating its formula
         self.last_fee_limit_msat: int | None = None
+        self.last_amount_msat: int | None = None
         # a real keypair, standing in for the node's own identity key - lets
         # tests of LUD-25 Offline verification (signing.mint_pubkey/
         # sign_note) exercise the real "Lightning Signed Message" signing
@@ -216,8 +218,12 @@ class FakeNode:
             return None
         return self.preimages.get(payment_hash)
 
-    async def pay_invoice(self, invoice: str, config, fee_limit_msat: int) -> PaymentResult:
+    async def pay_invoice(
+        self, invoice: str, config, fee_limit_msat: int, amount_msat: int | None = None
+    ) -> PaymentResult:
         self.last_fee_limit_msat = fee_limit_msat
+        # what an amountless invoice was told to pay, for the tests to check
+        self.last_amount_msat = amount_msat
         if self.pay_delay:
             await asyncio.sleep(self.pay_delay)
         if self.fail_reason is not None:
@@ -285,7 +291,6 @@ def node(monkeypatch: pytest.MonkeyPatch) -> FakeNode:
     # no real backoff in tests - individual tests only care whether
     # _confirm_payment eventually succeeds or gives up, never how long
     monkeypatch.setattr(router_module, "_CONFIRMATION_RETRY_DELAYS_SECONDS", ())
-    monkeypatch.setattr(signing_module, "fetch_node_info", fake.fetch_node_info)
     monkeypatch.setattr(signing_module, "sign_message", fake.sign_message)
     return fake
 
@@ -293,6 +298,47 @@ def node(monkeypatch: pytest.MonkeyPatch) -> FakeNode:
 @pytest.fixture
 def client(node: FakeNode) -> TestClient:
     return TestClient(app)
+
+
+def swap(client: TestClient, k1s: list[str], ps: list[str], amounts: list[int] | None = None, **extra) -> dict:
+    """LUD-25's swap: a form-encoded POST to the callback carrying every
+    `k1` to burn, a `p` per resulting note and one fewer `amount` than `p`
+    (each `p` but the last worth its `amount`, the last the rest). Answers
+    `"c": [cs1, ...]`, one per `p`."""
+    form = [("k1", k1) for k1 in k1s] + [("p", p) for p in ps] + [("amount", str(a)) for a in amounts or []]
+    form += [(key, str(value)) for key, value in extra.items()]
+    return client.post("/w/cb", content=urlencode(form), headers=_FORM).json()
+
+
+def melt(client: TestClient, k1: str, pr: str) -> dict:
+    """LUD-25's melt: LUD-03's GET with one `k1` and a `pr`."""
+    return client.get("/w/cb", params={"k1": k1, "pr": pr}).json()
+
+
+def transfer(client: TestClient, username: str, amount_msat: int, k1: str) -> dict:
+    """LUD-26's internal transfer: a form-encoded POST to the Lightning
+    Address's callback with the note's full value and its spend."""
+    return client.post(f"/p/{username}", content=urlencode({"amount": amount_msat, "k1": k1}), headers=_FORM).json()
+
+
+def verify_path(url: str) -> str:
+    """The path of a `verify` URL this mint handed out (TestClient wants a
+    path or its own base)."""
+    return "/verify/" + url.rsplit("/verify/", 1)[1]
+
+
+def certified_t(c: str, node: "FakeNode", h_or_q: str, amount_msat: int) -> int | None:
+    """The `t` a cs1 certificate was signed at, if it verifies for the note
+    (`h` of a bearer note, or hex(Q)) worth `amount_msat` against the
+    FakeNode's identity key at the TestClient's domain."""
+    q = bearer_id(h_or_q) if lnurlcashkernel.decode_note(h_or_q) is not None and len(h_or_q) == 64 else h_or_q
+    decoded = bech32m.decode_cs1(c)
+    if decoded is None or decoded[0] != amount_msat:
+        return None
+    return signing_module.verify_note(node.pubkey, q, "testserver", c)
+
+
+_FORM = {"Content-Type": "application/x-www-form-urlencoded"}
 
 
 @pytest.fixture
@@ -329,8 +375,7 @@ def melt_in_background(client: TestClient, k1: str, pr: str, monkeypatch: pytest
     mark_pending - a gap a preempted background thread can lose on a
     loaded machine, flaking the caller with "Not found" (this was
     test_verify.py::test_melt_verify_reports_unsettled_while_genuinely_pending
-    failing in CI). record_melt only runs for invoices carrying a payment
-    hash, so that wait is skipped for one without. node.pay_delay (still
+    failing in CI). node.pay_delay (still
     set by the caller) is what keeps the pending window open long enough
     afterward for the caller's own concurrent request to observe it - a
     single TestClient call otherwise blocks until the whole request,
@@ -346,21 +391,21 @@ def melt_in_background(client: TestClient, k1: str, pr: str, monkeypatch: pytest
         real_mark_pending(note_ids, payment_hash)
         marked_pending.set()
 
-    def _record_melt_and_signal(payment_hash, invoice):
-        real_record_melt(payment_hash, invoice)
+    def _record_melt_and_signal(payment_hash, invoice, note_id):
+        token = real_record_melt(payment_hash, invoice, note_id)
         melt_recorded.set()
+        return token
 
     monkeypatch.setattr(notes, "mark_pending", _mark_pending_and_signal)
     monkeypatch.setattr(notes, "record_melt", _record_melt_and_signal)
 
     def melt():
-        result["melt"] = client.get(f"/w/cb?k1={k1}&pr={pr}").json()
+        result["melt"] = client.get("/w/cb", params={"k1": k1, "pr": pr}).json()
 
     thread = threading.Thread(target=melt)
     thread.start()
     assert marked_pending.wait(timeout=5), "melt never marked the note pending"
-    if bolt11.decode(pr).payment_hash:
-        assert melt_recorded.wait(timeout=5), "melt never recorded its melts row"
+    assert melt_recorded.wait(timeout=5), "melt never recorded its melts row"
     thread.result = result  # type: ignore[attr-defined]
     return thread
 
@@ -386,15 +431,14 @@ def make_share() -> tuple[PrivateKey, str]:
 
 def address_proof(p: PrivateKey, action: str, username: str, cx1: str | None = None, domain: str = "testserver") -> str:
     """A share's ownership proof (signing.verify_register_signature): BIP-340
-    by `p` over sha256 of "LNURLcash:register:<domain>:<username>:<cx1>",
-    "LNURLcash:update:<domain>:<username>:<new cx1>" or
-    "LNURLcash:unregister:<domain>:<username>". `domain` defaults to the
-    TestClient's own host, which the mint folds into every proof."""
-    if action == "unregister":
-        message = f"LNURLcash:unregister:{domain}:{username}"
-    else:
-        message = f"LNURLcash:{action}:{domain}:{username}:{cx1}"
-    return sign_schnorr_message(p, sha256(message.encode()).digest()).hex()
+    by `p` (zero aux_rand, like a real WALLET) over tagged_hash(
+    "LNURLcash/register", "<domain>:<username>:<cx1>"), likewise
+    "LNURLcash/update" with the new cx1, or tagged_hash(
+    "LNURLcash/unregister", "<domain>:<username>"). `domain` defaults to
+    the TestClient's own host, which the mint folds into every proof."""
+    message = f"{domain}:{username}" if action == "unregister" else f"{domain}:{username}:{cx1}"
+    digest = derivation.tagged_hash(f"LNURLcash/{action}".encode(), message.encode())
+    return sign_schnorr_message(p, digest).hex()
 
 
 def register_share(client: TestClient, username: str) -> tuple[PrivateKey, str]:
@@ -420,3 +464,15 @@ def settle_polled(node: "FakeNode", payment_hash: str) -> None:
     router.settle_polled_mints)."""
     node.settled.add(payment_hash)
     asyncio.run(router_module.settle_polled_mints())
+
+
+def verify_token_of(payment_hash: str, kind: str = "melt") -> str:
+    """The verify path of the newest token this mint handed out for
+    `payment_hash` - for a test that only knows the payment hash (a melt
+    still in flight in another thread, say)."""
+    row = notes.conn.execute(
+        "SELECT token FROM verify_tokens WHERE payment_hash = ? AND kind = ? ORDER BY rowid DESC LIMIT 1",
+        (payment_hash, kind),
+    ).fetchone()
+    assert row is not None, f"no {kind} verify token for {payment_hash}"
+    return f"/verify/{row[0]}"

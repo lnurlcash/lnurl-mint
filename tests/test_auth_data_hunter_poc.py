@@ -43,7 +43,7 @@ def test_f1_verify_disclosure_requires_verify_enabled(client: TestClient, node: 
 
     # the note is the victim's to rotate, at whatever speed they like
     _, victim_h = fresh_secret()
-    rotate = client.get(f"/w/cb?k1={victim_secret}&p1={victim_h}")
+    rotate = client.post("/w/cb", data={"k1": victim_secret, "p": victim_h})
     assert rotate.json()["status"] == "OK", rotate.text
     assert notes.note_amount(bearer_id(victim_h)) == 50_000
 
@@ -71,7 +71,7 @@ def test_f3_withdraw_rejects_pending_note_with_spec_reason(client: TestClient, n
     payment_gate = threading.Event()
     real_pay_invoice = router_module.pay_invoice
 
-    async def gated_pay_invoice(invoice, config, fee_limit_msat):
+    async def gated_pay_invoice(invoice, config, fee_limit_msat, amount_msat=None):
         for _ in range(600):
             if payment_gate.is_set():
                 break
@@ -84,7 +84,7 @@ def test_f3_withdraw_rejects_pending_note_with_spec_reason(client: TestClient, n
     # from a thread to observe the pending window from the main one
     melt_resp = {}
     t = threading.Thread(
-        target=lambda: melt_resp.setdefault("r", client.get(f"/w/cb?k1={k1}&pr={fake_invoice(10_000)}"))
+        target=lambda: melt_resp.setdefault("r", client.get("/w/cb", params={"k1": k1, "pr": fake_invoice(10_000)}))
     )
     t.start()
     while notes.pending_melts() == {}:
@@ -93,13 +93,13 @@ def test_f3_withdraw_rejects_pending_note_with_spec_reason(client: TestClient, n
         # note is reserved (pending=1) by the in-flight melt
         assert notes.pending_melts() != {}
 
-        # the informational endpoint now tells the same truth as the
-        # mutating one, with the spec's own distinct reason
+        # the informational endpoint never advertises it as withdrawable:
+        # a pending note is worth 0, with no certificate (LUD-25)
         info = client.get(f"/w?k1={k1}").json()
-        assert info == {"status": "ERROR", "reason": "pending"}, info
+        assert info["maxWithdrawable"] == 0 and "c" not in info["lnurlcash"], info
 
         _, h = fresh_secret()
-        rotate = client.get(f"/w/cb?k1={k1}&p1={h}").json()
+        rotate = client.post("/w/cb", data={"k1": k1, "p": h}).json()
         assert rotate["reason"] == "pending"
     finally:
         payment_gate.set()
@@ -119,8 +119,8 @@ def test_f4_rotate_onto_pending_mint_rejected_victim_unharmed(client: TestClient
 
     # the squat on the note the victim's mint will credit fails atomically
     # - nothing planted, nothing burned
-    r1 = client.get(f"/w/cb?k1={attacker_k1}&p1={victim_comment}")
-    assert r1.json() == {"status": "ERROR", "reason": "already in use"}, r1.text
+    r1 = client.post("/w/cb", data={"k1": attacker_k1, "p": victim_comment})
+    assert r1.json() == {"status": "ERROR", "reason": "pending"}, r1.text
     assert notes.note_amount(bearer_id(victim_comment)) is None  # no squatter row
     attacker_id = k1_id(attacker_k1)
     assert notes.note_amount(attacker_id) == 10_000  # attacker's note intact

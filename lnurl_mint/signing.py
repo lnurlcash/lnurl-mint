@@ -1,9 +1,12 @@
 import logging
+import time
 from hashlib import sha256
 
 from coincurve import PublicKey, PublicKeyXOnly
 
-from .node import LightningBackendConfig, fetch_node_info, sign_message
+from .bech32m import decode_cs1
+from .derivation import tagged_hash
+from .node import LightningBackendConfig, cached_fetch_node_info, sign_message
 
 # LUD-25 Offline verification: signed via this mint's own funding-source
 # identity. For lnd/cln that's the node's signmessage RPC, which always
@@ -36,17 +39,19 @@ def lightning_signed_message_digest(message: str) -> bytes:
     return sha256(sha256(_LIGHTNING_SIGNED_MESSAGE_PREFIX + message.encode()).digest()).digest()
 
 
-def _message(note_id_hex: str, domain: str, amount_msat: int) -> str:
+def _message(note_id_hex: str, domain: str, amount_msat: int, t: int) -> str:
     """The message a note's `cs1` certificate commits to, per LUD-25's
-    Offline verification: "LNURLcash:<domain>:<amount_msat>:<hex(Q)>",
-    `domain` this mint's lowercase hostname, the string its canonical spend
-    transaction commits to, so a certificate never vouches for a note at
-    another mint (luds 92abbb3). `note_id_hex`
-    is the note's output key Q, lowercase hex - this mint's own storage id,
-    and exactly what the `cp1` a WALLET disclosed decodes to - so a holder
-    can prove issuance without revealing the spend, and this mint never
-    needs a secret to produce or verify one: it never has one."""
-    return f"{_DOMAIN_TAG}:{domain}:{amount_msat}:{note_id_hex}"
+    Offline verification: "LNURLcash:<domain>:<amount_msat>:<hex(Q)>:<t>",
+    `domain` this mint's canonical domain (the string its canonical spend
+    transaction commits to, see config.canonical_domain), so a certificate
+    never vouches for a note at another mint. `note_id_hex` is the note's
+    output key Q, lowercase hex - this mint's own storage id, and exactly
+    what the `cp1` a WALLET disclosed decodes to - so a holder can prove
+    issuance without revealing the spend, and this mint never needs a
+    secret to produce or verify one: it never has one. `t` is the Unix time
+    of signing: a certificate attests that Q was outstanding with that value
+    at `t` (luds fd80cdd)."""
+    return f"{_DOMAIN_TAG}:{domain}:{amount_msat}:{note_id_hex}:{t}"
 
 
 async def mint_pubkey(config: LightningBackendConfig) -> str | None:
@@ -67,7 +72,7 @@ async def mint_pubkey(config: LightningBackendConfig) -> str | None:
 
         return signing_pubkey_hex(config)
     try:
-        info = await fetch_node_info(config)
+        info = await cached_fetch_node_info(config)
     except Exception as exc:
         # not raised (offline verification is optional, see this
         # function's own docstring) but must not vanish with zero trace
@@ -77,77 +82,94 @@ async def mint_pubkey(config: LightningBackendConfig) -> str | None:
     return info.uri.split("@")[0] if info.uri else None
 
 
-async def sign_note(note_id_hex: str, domain: str, amount_msat: int, config: LightningBackendConfig) -> str | None:
-    """A recoverable signature over (domain, note_id_hex, amount_msat) per LUD-25's
-    Offline verification, signed by the funding source node's own
-    signmessage RPC, as 65 bytes (r, then s, then recovery id),
-    hex-encoded. `note_id_hex` is the note's output key Q - for a
-    rotate/split/merge exactly the `p1`/`p2` a WALLET disclosed, so this
-    mint signs what it was given, never a secret it derived itself. The
-    signmessage RPC itself returns recovery-id-leading bytes; per LUD-25
-    those are reordered here into r ‖ s ‖ recovery-id before being handed
-    out, matching raw BOLT11 signatures. None if signing
-    isn't possible right now (no funding source, or it's unreachable) -
-    never raises, since a rotate/split/merge must still succeed without
-    it."""
+async def sign_note(
+    note_id_hex: str, domain: str, amount_msat: int, config: LightningBackendConfig
+) -> tuple[bytes, int] | None:
+    """A recoverable signature over (domain, note_id_hex, amount_msat, t)
+    per LUD-25's Offline verification, signed by the funding source node's
+    own signmessage RPC at `t`, this mint's own clock's now - never ahead of
+    it. Returns (r || s || recovery-id, t): the signmessage RPC itself
+    returns recovery-id-leading bytes; per LUD-25 those are reordered here
+    into r || s || recovery-id, matching raw BOLT11 signatures, and
+    bech32m.encode_cs1 appends `t`. `note_id_hex` is the note's output key Q
+    - for a swap exactly the `p` a WALLET disclosed, so this mint signs what
+    it was given, never a secret it derived itself. None if signing isn't
+    possible right now (no funding source, or it's unreachable) - never
+    raises; the caller decides what a missing certificate means (LUD-25
+    makes certifying every outstanding note a MUST, so router.py refuses to
+    describe or mint a note it cannot certify)."""
     if not config.backend:
         return None
+    t = int(time.time())
     try:
-        r_s, recovery_id = await sign_message(_message(note_id_hex, domain, amount_msat), config)
+        r_s, recovery_id = await sign_message(_message(note_id_hex, domain, amount_msat, t), config)
     except Exception as exc:
         # not raised (see this function's own docstring) but must not
         # vanish with zero trace either - a signing RPC that always fails
         # (e.g. a macaroon/rune scoped without signmessage permission)
-        # would otherwise look identical to "everything's fine, offline
-        # verification is just turned off", indistinguishable from the
+        # would otherwise look identical to "everything's fine", from the
         # logs alone
         logging.warning("sign_note: could not sign via %s funding source: %s", config.backend, exc)
         return None
-    return (r_s + bytes([recovery_id])).hex()
+    return r_s + bytes([recovery_id]), t
 
 
-def verify_note(pubkey_hex: str, note_id_hex: str, domain: str, amount_msat: int, signature_hex: str) -> bool:
-    """Verifies a signature produced by sign_note against a mintPubkey - the
-    check a WALLET performs offline, by reconstructing the same "Lightning
-    Signed Message" digest lnd/cln computed internally when signing.
-    `note_id_hex` is the note's output key Q, hex - what a real WALLET
-    already has on hand, since it generated the note itself. This mint never calls it itself; it exists for the
-    test suite to confirm sign_note produces what the spec's algorithm
-    expects."""
-    signature = bytes.fromhex(signature_hex)
-    digest = lightning_signed_message_digest(_message(note_id_hex, domain, amount_msat))
-    recovered = PublicKey.from_signature_and_message(signature, digest, hasher=None)
-    return recovered.format(compressed=True).hex() == pubkey_hex
-
-
-# Everything a WALLET signs outside a note spend - the registration
-# ownership proof below - is a plain BIP-340 Schnorr signature over
-# sha256(a message): BIP-340 signers only accept a 32-byte message. A note
-# spend itself (ck1/cw1) signs a transaction sighash instead, verified by
-# lnurlcashkernel (see spend.py), never here.
-def _schnorr_digest(message: str) -> bytes:
-    return sha256(message.encode()).digest()
+def verify_note(pubkey_hex: str, note_id_hex: str, domain: str, cs1: str) -> int | None:
+    """The `t` a `cs1` certificate was signed at, if it verifies against a
+    mintPubkey for this note at `domain` - the check a WALLET performs
+    offline, by reconstructing the same "Lightning Signed Message" digest
+    lnd/cln computed internally when signing, from the amount and `t` the
+    cs1 itself carries. None if it does not. `note_id_hex` is the note's
+    output key Q, hex - what a real WALLET already has on hand, since it
+    generated the note itself. This mint never calls it itself; it exists
+    for the test suite to confirm sign_note produces what the spec's
+    algorithm expects."""
+    decoded = decode_cs1(cs1)
+    if decoded is None:
+        return None
+    amount_msat, signature, t = decoded
+    digest = lightning_signed_message_digest(_message(note_id_hex.lower(), domain, amount_msat, t))
+    try:
+        recovered = PublicKey.from_signature_and_message(signature, digest, hasher=None)
+    except Exception:
+        return None
+    return t if recovered.format(compressed=True).hex() == pubkey_hex.lower() else None
 
 
 # A Lightning Address registration's ownership proof (LUD-26, router.py's
 # POST/PUT/DELETE /.well-known/lnurlp/{username}): a BIP-340 signature by a
-# share's own key p (S/a'/2/n'), verified against x(P) of a cx1, over
+# share's own key p (S/a'/2/n'), verified against x(P) of a cx1, over a
+# BIP-340 tagged hash (luds 139c239):
 #
-#   sha256("LNURLcash:register:<domain>:<username>:<cx1>")      POST, and a PUT's newsig
-#   sha256("LNURLcash:update:<domain>:<username>:<new cx1>")    a PUT's sig, by the key on file
-#   sha256("LNURLcash:unregister:<domain>:<username>")          DELETE, by the key on file
+#   tagged_hash("LNURLcash/register", "<domain>:<username>:<cx1>")      POST, and a PUT's newsig
+#   tagged_hash("LNURLcash/update", "<domain>:<username>:<new cx1>")    a PUT's sig, by the key on file
+#   tagged_hash("LNURLcash/unregister", "<domain>:<username>")          DELETE, by the key on file
 #
-# hashed for the same 32-byte-message reason _schnorr_digest's own docstring
-# gives. Domain-separated from a note's own spend (which signs a transaction
-# sighash, never a text message); `action` and `username` fold in so a proof
-# never applies to another action or name; `domain` (this mint's own
-# hostname) so a proof captured by one mint is never replayed at another;
-# and `cx1` so a proof never puts another chain code or parity byte around
-# the same x(P) on file, nor redirects an update anywhere else.
-def _register_message(action: str, domain: str, username: str, cx1: str | None) -> str:
+# The tag domain-separates each action from the others and from anything
+# else a key signs (a note's own spend signs a transaction sighash, never a
+# text message); `username` folds in so a proof never applies to another
+# name; `domain` (this mint's canonical domain) so a proof captured by one
+# mint is never replayed at another; and `cx1` so a proof never puts
+# another chain code or parity byte around the same x(P) on file, nor
+# redirects an update anywhere else. A note spend itself (ck1/cw1) is
+# verified by lnurlcashkernel (see spend.py), never here.
+_PROOF_ACTIONS = ("register", "update", "unregister")
+
+
+def address_proof_digest(action: str, domain: str, username: str, cx1: str | None) -> bytes:
+    """The 32-byte digest a LUD-26 ownership proof signs: BIP-340's
+    tagged_hash("LNURLcash/<action>", message), message as above, `cx1` in
+    lowercase. Raises ValueError for an unknown action, or a register or
+    update without a cx1."""
+    if action not in _PROOF_ACTIONS:
+        raise ValueError(f"unknown proof action {action!r}")
     if action == "unregister":
-        return f"{_DOMAIN_TAG}:unregister:{domain}:{username}"
-    return f"{_DOMAIN_TAG}:{action}:{domain}:{username}:{cx1}"
+        message = f"{domain}:{username}"
+    else:
+        if cx1 is None:
+            raise ValueError(f"a {action} proof binds a cx1")
+        message = f"{domain}:{username}:{cx1.lower()}"
+    return tagged_hash(f"{_DOMAIN_TAG}/{action}".encode(), message.encode())
 
 
 def verify_register_signature(
@@ -156,16 +178,11 @@ def verify_register_signature(
     """Whether `signature_hex` is a valid registration ownership-proof
     Schnorr signature by `pubkey` (an x(P), 32 bytes: the cx1 being
     registered, or the one on file - router._proves picks which) over
-    sha256(_register_message(action, domain, username, cx1)). `username`
-    is lowercase and `cx1` its canonical lowercase spelling, as signed.
-    False (never raises) on a malformed signature."""
+    address_proof_digest(action, domain, username, cx1). False (never
+    raises) on a malformed signature."""
     try:
-        signature = bytes.fromhex(signature_hex)
-    except ValueError:
-        return False
-    try:
-        return PublicKeyXOnly(pubkey).verify(
-            signature, _schnorr_digest(_register_message(action, domain, username, cx1))
-        )
+        signature = bytes.fromhex(signature_hex.strip())
+        digest = address_proof_digest(action, domain, username, cx1)
+        return PublicKeyXOnly(pubkey).verify(signature, digest)
     except ValueError:
         return False

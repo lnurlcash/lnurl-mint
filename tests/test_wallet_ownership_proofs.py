@@ -6,11 +6,11 @@ rotate/split/merge and the informational GET."""
 from hashlib import sha256
 from os import urandom
 
-from coincurve import PrivateKey, PublicKey
+from coincurve import PrivateKey
 from fastapi.testclient import TestClient
 
 from lnurl_mint import bech32m
-from lnurl_mint.signing import lightning_signed_message_digest
+from lnurl_mint.signing import lightning_signed_message_digest, verify_note
 from tests.conftest import FakeNode, ck1_for, k1_id, sign_schnorr_message
 
 
@@ -63,12 +63,8 @@ def test_informational_get_includes_cs1_certificate(client: TestClient, node: Fa
     sk, cp1 = _mint_cp1_note(client, node, 5000)
     k1 = _ck1(sk)
     data = client.get(f"/w?k1={k1}").json()
-    assert "c" in data
-    amount_msat, sig = bech32m.decode_cs1(data["c"])
-    assert amount_msat == 5000
-    digest = lightning_signed_message_digest(f"LNURLcash:testserver:{amount_msat}:{bech32m.decode_cp1(cp1).hex()}")
-    recovered = PublicKey.from_signature_and_message(sig, digest, hasher=None)
-    assert recovered.format(compressed=True).hex() == node.pubkey
+    assert verify_note(node.pubkey, bech32m.decode_cp1(cp1).hex(), "testserver", data["lnurlcash"]["c"])
+    assert bech32m.decode_cs1(data["lnurlcash"]["c"])[0] == 5000
 
 
 def test_bearer_note_informational_get_includes_cs1_too(client: TestClient, node: FakeNode, mint_note):
@@ -77,11 +73,8 @@ def test_bearer_note_informational_get_includes_cs1_too(client: TestClient, node
     exactly like a key-path note."""
     k1 = mint_note(5000)
     data = client.get(f"/w?k1={k1}").json()
-    amount_msat, sig = bech32m.decode_cs1(data["c"])
-    assert amount_msat == 5000
-    digest = lightning_signed_message_digest(f"LNURLcash:testserver:{amount_msat}:{k1_id(k1)}")
-    recovered = PublicKey.from_signature_and_message(sig, digest, hasher=None)
-    assert recovered.format(compressed=True).hex() == node.pubkey
+    assert verify_note(node.pubkey, k1_id(k1), "testserver", data["lnurlcash"]["c"])
+    assert bech32m.decode_cs1(data["lnurlcash"]["c"])[0] == 5000
 
 
 def test_ck1_signed_for_another_domain_is_rejected(client: TestClient, node: FakeNode):
@@ -89,10 +82,10 @@ def test_ck1_signed_for_another_domain_is_rejected(client: TestClient, node: Fak
     one this mint never answers on is a replay from elsewhere."""
     sk, cp1 = _mint_cp1_note(client, node, 5000)
     foreign = _ck1(sk, "other.example")
-    assert client.get(f"/w?k1={foreign}").json() == {"status": "ERROR", "reason": "Unknown note."}
+    assert client.get(f"/w?k1={foreign}").json() == {"status": "ERROR", "reason": "Invalid spend."}
     _, new_cp1 = _note_keypair()
-    data = client.get(f"/w/cb?k1={foreign}&p1={new_cp1}").json()
-    assert data == {"status": "ERROR", "reason": "Invalid or already spent k1."}
+    data = client.post("/w/cb", data={"k1": foreign, "p": new_cp1}).json()
+    assert data == {"status": "ERROR", "reason": "Invalid spend."}
     assert client.get(f"/w?k1={_ck1(sk)}").json()["maxWithdrawable"] == 5000
 
 
@@ -117,39 +110,32 @@ def test_recovery_scan_via_p_equals_cp1_also_includes_cs1_certificate(client: Te
     just to obtain a certificate it could already prove it's entitled to."""
     sk, cp1 = _mint_cp1_note(client, node, 5000)
     data = client.get(f"/w?p={cp1}").json()
-    assert "c" in data
-    amount_msat, sig = bech32m.decode_cs1(data["c"])
-    assert amount_msat == 5000
-    digest = lightning_signed_message_digest(f"LNURLcash:testserver:{amount_msat}:{bech32m.decode_cp1(cp1).hex()}")
-    recovered = PublicKey.from_signature_and_message(sig, digest, hasher=None)
-    assert recovered.format(compressed=True).hex() == node.pubkey
+    assert verify_note(node.pubkey, bech32m.decode_cp1(cp1).hex(), "testserver", data["lnurlcash"]["c"])
+    assert bech32m.decode_cs1(data["lnurlcash"]["c"])[0] == 5000
 
 
 def test_recovery_scan_reports_a_spent_cp1_note_as_spent_not_unknown(client: TestClient, node: FakeNode):
     sk, cp1 = _mint_cp1_note(client, node, 5000)
     k1 = _ck1(sk)
     new_sk, new_cp1 = _note_keypair()
-    assert client.get(f"/w/cb?k1={k1}&p1={new_cp1}").json()["status"] == "OK"
+    assert client.post("/w/cb", data={"k1": k1, "p": new_cp1}).json()["status"] == "OK"
 
     data = client.get(f"/w?p={cp1}").json()
-    assert data == {"status": "ERROR", "reason": "already in use"}
+    # burned: worth 0 with no certificate, which a recovery scan counts used
+    assert data["maxWithdrawable"] == 0 and "c" not in data["lnurlcash"]
 
 
 def test_rotate_cp1_note_produces_cp1_output_with_certificate(client: TestClient, node: FakeNode):
     sk, cp1 = _mint_cp1_note(client, node, 5000)
     k1 = _ck1(sk)
     new_sk, new_cp1 = _note_keypair()
-    data = client.get(f"/w/cb?k1={k1}&p1={new_cp1}").json()
+    data = client.post("/w/cb", data={"k1": k1, "p": new_cp1}).json()
     assert data["status"] == "OK"
-    amount_msat, sig = bech32m.decode_cs1(data["c"])
-    assert amount_msat == 5000
-    new_pk = bech32m.decode_cp1(new_cp1)
-    digest = lightning_signed_message_digest(f"LNURLcash:testserver:{amount_msat}:{new_pk.hex()}")
-    recovered = PublicKey.from_signature_and_message(sig, digest, hasher=None)
-    assert recovered.format(compressed=True).hex() == node.pubkey
+    assert verify_note(node.pubkey, bech32m.decode_cp1(new_cp1).hex(), "testserver", data["c"][0])
+    assert bech32m.decode_cs1(data["c"][0])[0] == 5000
 
     # old note is burned, new one is spendable under the new key
-    assert client.get(f"/w?k1={k1}").json()["reason"] == "already in use"
+    assert client.get(f"/w?k1={k1}").json()["maxWithdrawable"] == 0
     new_k1 = _ck1(new_sk)
     assert client.get(f"/w?k1={new_k1}").json()["maxWithdrawable"] == 5000
 
@@ -159,10 +145,9 @@ def test_split_cp1_note_produces_two_cp1_outputs(client: TestClient, node: FakeN
     k1 = _ck1(sk)
     out_sk, out_cp1 = _note_keypair()
     change_sk, change_cp1 = _note_keypair()
-    data = client.get(f"/w/cb?k1={k1}&amount=2000&p1={out_cp1}&p2={change_cp1}").json()
+    data = client.post("/w/cb", data={"k1": k1, "p": [out_cp1, change_cp1], "amount": 2000}).json()
     assert data["status"] == "OK"
-    assert bech32m.decode_cs1(data["c"])[0] == 2000
-    assert bech32m.decode_cs1(data["c2"])[0] == 3000
+    assert [bech32m.decode_cs1(c)[0] for c in data["c"]] == [2000, 3000]
 
     out_k1 = _ck1(out_sk)
     change_k1 = _ck1(change_sk)
@@ -176,9 +161,9 @@ def test_merge_mixes_legacy_and_cp1_notes(client: TestClient, node: FakeNode, mi
     ck1 = _ck1(sk)
     out_sk, out_cp1 = _note_keypair()
 
-    data = client.get(f"/w/cb?k1={legacy_k1}&k1={ck1}&p1={out_cp1}").json()
+    data = client.post("/w/cb", data={"k1": [legacy_k1, ck1], "p": out_cp1}).json()
     assert data["status"] == "OK"
-    assert bech32m.decode_cs1(data["c"])[0] == 5000
+    assert bech32m.decode_cs1(data["c"][0])[0] == 5000
 
     out_k1 = _ck1(out_sk)
     assert client.get(f"/w?k1={out_k1}").json()["maxWithdrawable"] == 5000
@@ -192,8 +177,8 @@ def test_bare_pubkey_cannot_redeem_a_cp1_note(client: TestClient, node: FakeNode
     seen, breaking the entire bearer-secret model key-path notes rely on."""
     sk, cp1 = _mint_cp1_note(client, node, 5000)
     _, new_cp1 = _note_keypair()
-    data = client.get(f"/w/cb?k1={cp1}&p1={new_cp1}").json()
-    assert data == {"status": "ERROR", "reason": "Invalid or already spent k1."}
+    data = client.post("/w/cb", data={"k1": cp1, "p": new_cp1}).json()
+    assert data == {"status": "ERROR", "reason": "Invalid spend."}
 
 
 def test_forged_ck1_signature_rejected(client: TestClient, node: FakeNode):
@@ -201,8 +186,8 @@ def test_forged_ck1_signature_rejected(client: TestClient, node: FakeNode):
     other_sk = PrivateKey()
     forged = _ck1(other_sk)  # a signature valid for a note that was never minted
     _, new_cp1 = _note_keypair()
-    data = client.get(f"/w/cb?k1={forged}&p1={new_cp1}").json()
-    assert data == {"status": "ERROR", "reason": "Invalid or already spent k1."}
+    data = client.post("/w/cb", data={"k1": forged, "p": new_cp1}).json()
+    assert data == {"status": "ERROR", "reason": "unknown note"}
 
 
 def test_malformed_ck1_rejected(client: TestClient):
@@ -210,7 +195,7 @@ def test_malformed_ck1_rejected(client: TestClient):
     fail the same way a malformed legacy k1 does, never a 500."""
     _, new_cp1 = _note_keypair()
     bad = "ck1" + "q" * 110
-    data = client.get(f"/w/cb?k1={bad}&p1={new_cp1}").json()
+    data = client.post("/w/cb", data={"k1": bad, "p": new_cp1}).json()
     assert data["status"] == "ERROR"
 
 
@@ -240,6 +225,6 @@ def test_old_ck1_shapes_are_refused(client: TestClient, node: FakeNode):
     sk, cp1 = _mint_cp1_note(client, node, 5000)
     _, new_cp1 = _note_keypair()
     for old_k1 in _old_ck1s(sk):
-        assert client.get(f"/w?k1={old_k1}").json() == {"status": "ERROR", "reason": "Unknown note."}
-        assert client.get(f"/w/cb?k1={old_k1}&p1={new_cp1}").json()["status"] == "ERROR"
+        assert client.get(f"/w?k1={old_k1}").json() == {"status": "ERROR", "reason": "Invalid spend."}
+        assert client.post("/w/cb", data={"k1": old_k1, "p": new_cp1}).json()["status"] == "ERROR"
     assert client.get(f"/w?k1={_ck1(sk)}").json()["maxWithdrawable"] == 5000

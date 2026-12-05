@@ -78,6 +78,9 @@ def _race_http(ph: str, k1: str, w_racers: int, verify_racers: int) -> list[dict
     """Fire w_racers x /w and verify_racers x /verify concurrently on ONE
     event loop - exactly how uvicorn interleaves them in production."""
 
+    # verify URLs are tokens (LUD-25), never the payment hash
+    verify = f"/verify/{notes.mint_token(ph)}"
+
     async def gather() -> list[dict]:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
@@ -86,7 +89,7 @@ def _race_http(ph: str, k1: str, w_racers: int, verify_racers: int) -> list[dict
                 return (await ac.get(f"/w?k1={k1}")).json()
 
             async def hit_verify() -> dict:
-                return (await ac.get(f"/verify/{ph}")).json()
+                return (await ac.get(verify)).json()
 
             return await asyncio.gather(
                 *(hit_w() for _ in range(w_racers)), *(hit_verify() for _ in range(verify_racers))

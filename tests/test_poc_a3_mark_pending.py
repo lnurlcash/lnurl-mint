@@ -54,14 +54,14 @@ def test_a3_http_melt_rejects_multiple_k1s_before_any_reservation(client: TestCl
     """Ground 2: a melt can never even reach mark_pending with >1 k1."""
     k1a, k1b = mint_note(10_000), mint_note(10_000)
     pr = fake_invoice(20_000)
-    resp = client.get(f"/w/cb?k1={k1a}&k1={k1b}&pr={pr}")
+    resp = client.get("/w/cb", params=[("k1", k1a), ("k1", k1b), ("pr", pr)])
     assert resp.json()["status"] == "ERROR", resp.text
-    assert "cannot be combined" in resp.json()["reason"]
+    assert "exactly one k1" in resp.json()["reason"]
     # both notes remain fully spendable - nothing was reserved
     assert _is_pending(_note_id(k1a)) is False
     assert _is_pending(_note_id(k1b)) is False
     _, h = fresh_secret()
-    assert client.get(f"/w/cb?k1={k1a}&p1={h}").json()["status"] == "OK"
+    assert client.post("/w/cb", data={"k1": k1a, "p": h}).json()["status"] == "OK"
 
 
 def test_a3_mark_pending_validates_every_id_at_any_position(client: TestClient, node, mint_note):
@@ -73,12 +73,12 @@ def test_a3_mark_pending_validates_every_id_at_any_position(client: TestClient, 
 
     # garbage LAST: the described bug shape would reserve real_id and skip
     # validating the rest - instead the whole call aborts
-    with pytest.raises(ValueError, match="Invalid or already spent k1"):
+    with pytest.raises(ValueError, match="already in use"):
         notes.mark_pending([real_id, GARBAGE_ID], ph)
     assert _is_pending(real_id) is False  # NOT silently reserved
 
     # garbage FIRST: same abort
-    with pytest.raises(ValueError, match="Invalid or already spent k1"):
+    with pytest.raises(ValueError, match="already in use"):
         notes.mark_pending([GARBAGE_ID, real_id], ph)
     assert _is_pending(real_id) is False
 
@@ -86,8 +86,8 @@ def test_a3_mark_pending_validates_every_id_at_any_position(client: TestClient, 
     spent_k1 = mint_note(10_000)
     spent_id = _materialize(client, spent_k1)
     _, h = fresh_secret()
-    assert client.get(f"/w/cb?k1={spent_k1}&p1={h}").json()["status"] == "OK"
-    with pytest.raises(ValueError, match="Invalid or already spent k1"):
+    assert client.post("/w/cb", data={"k1": spent_k1, "p": h}).json()["status"] == "OK"
+    with pytest.raises(ValueError, match="already in use"):
         notes.mark_pending([real_id, spent_id], ph)
     assert _is_pending(real_id) is False
 
@@ -102,7 +102,7 @@ def test_a3_mark_pending_validates_every_id_at_any_position(client: TestClient, 
 
     # sanity: the real note still rotates fine - nothing above reserved it
     _, h2 = fresh_secret()
-    assert client.get(f"/w/cb?k1={real_k1}&p1={h2}").json()["status"] == "OK"
+    assert client.post("/w/cb", data={"k1": real_k1, "p": h2}).json()["status"] == "OK"
 
 
 def test_a3_finalize_and_restore_on_never_reserved_ids_are_noops_for_unknown_ids():

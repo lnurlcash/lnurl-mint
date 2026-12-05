@@ -17,6 +17,11 @@ from dataclasses import dataclass
 
 import lnurlcashkernel as kernel
 
+# a spend that does not open its note, or is no spend at all. Free text, not
+# one of LUD-25's fixed reasons: explaining a failed key-path signature only
+# helps someone guess
+INVALID_SPEND = "Invalid spend."
+
 
 @dataclass(frozen=True)
 class ParsedK1:
@@ -27,8 +32,8 @@ class ParsedK1:
 
 
 def decode_note(value: str) -> str | None:
-    """hex(Q) of whatever was put where a `cp1` goes (a mint comment, p1/p2,
-    ?p=): a `cp1`, or a bearer note's 64-hex `h` (short form). None if it is
+    """hex(Q) of whatever was put where a `cp1` goes (a mint comment, a
+    swap's p, ?p=): a `cp1`, or a bearer note's 64-hex `h` (short form). None if it is
     neither."""
     q = kernel.decode_note(value)
     return q.hex() if q is not None else None
@@ -52,8 +57,7 @@ def verify(parsed: ParsedK1, locked_at: int, domains: list[str]) -> str | None:
 
     The reason is safe to hand back for a script path - a `cw1` discloses its
     whole secret already, so explaining its failure can't help anyone guess
-    another - but a key-path failure only ever says "invalid", same as an
-    unknown note."""
+    another - but a key-path failure only ever says INVALID_SPEND."""
     spend = parsed.spend
     q = bytes.fromhex(parsed.note_id)
     now = int(time.time())
@@ -65,5 +69,5 @@ def verify(parsed: ParsedK1, locked_at: int, domains: list[str]) -> str | None:
         except kernel.SpendRejected as exc:
             reason = exc.reason
     if spend.key_path:
-        return "Invalid or already spent k1."
+        return INVALID_SPEND
     return reason

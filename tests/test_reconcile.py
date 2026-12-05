@@ -20,9 +20,9 @@ def _leave_a_note_pending(client: TestClient, node: FakeNode, mint_note, amount_
     node.fail_payments = True
     node.is_payment_complete_raises = True
     pr = fake_invoice(amount_msat)
-    assert client.get(f"/w/cb?k1={k1}&pr={pr}").json() == {"status": "OK"}
+    assert client.get("/w/cb", params={"k1": k1, "pr": pr}).json()["status"] == "OK"
     _, h = fresh_secret()
-    assert client.get(f"/w/cb?k1={k1}&p1={h}").json() == {"status": "ERROR", "reason": "pending"}
+    assert client.post("/w/cb", data={"k1": k1, "p": h}).json() == {"status": "ERROR", "reason": "pending"}
     return k1
 
 
@@ -34,7 +34,7 @@ def test_reconcile_finalizes_a_pending_note_once_confirmed_paid(client: TestClie
     asyncio.run(router_module.reconcile_pending_melts(settings.funding_source()))
 
     # burned for good, not just still-pending
-    assert client.get(f"/w?k1={k1}").json()["status"] == "ERROR"
+    assert client.get(f"/w?k1={k1}").json()["maxWithdrawable"] == 0
 
 
 def test_reconcile_restores_a_pending_note_once_confirmed_not_paid(client: TestClient, node: FakeNode, mint_note):
@@ -47,7 +47,7 @@ def test_reconcile_restores_a_pending_note_once_confirmed_not_paid(client: TestC
     assert client.get(f"/w?k1={k1}").json()["maxWithdrawable"] == 5000
     # no longer pending - a fresh melt is accepted again
     _, h = fresh_secret()
-    assert client.get(f"/w/cb?k1={k1}&p1={h}").json()["status"] == "OK"
+    assert client.post("/w/cb", data={"k1": k1, "p": h}).json()["status"] == "OK"
 
 
 def test_reconcile_leaves_still_unconfirmable_notes_pending_without_retrying(
@@ -63,7 +63,7 @@ def test_reconcile_leaves_still_unconfirmable_notes_pending_without_retrying(
 
     assert node.is_payment_complete_calls == 1
     _, h = fresh_secret()
-    assert client.get(f"/w/cb?k1={k1}&p1={h}").json() == {"status": "ERROR", "reason": "pending"}
+    assert client.post("/w/cb", data={"k1": k1, "p": h}).json() == {"status": "ERROR", "reason": "pending"}
 
 
 def test_reconcile_writes_still_unconfirmed_notes_to_error_log(
@@ -107,7 +107,7 @@ def test_app_boot_reconciles_a_note_left_pending_by_a_previous_process(
     with TestClient(app):
         pass  # boot runs and shuts down here
 
-    assert client.get(f"/w?k1={k1}").json()["status"] == "ERROR"  # burned during that boot
+    assert client.get(f"/w?k1={k1}").json()["maxWithdrawable"] == 0  # burned during that boot
 
 
 def test_periodic_monitor_reconciles_a_note_that_resolves_after_boot(
@@ -126,7 +126,7 @@ def test_periodic_monitor_reconciles_a_note_that_resolves_after_boot(
         # still unresolvable when this process boots - matches the state
         # the note was left in
         _, h = fresh_secret()
-        assert client.get(f"/w/cb?k1={k1}&p1={h}").json() == {"status": "ERROR", "reason": "pending"}
+        assert client.post("/w/cb", data={"k1": k1, "p": h}).json() == {"status": "ERROR", "reason": "pending"}
 
         # only now does the underlying payment become confirmable - no
         # further boot happens, only the periodic monitor's own later tick
@@ -135,7 +135,7 @@ def test_periodic_monitor_reconciles_a_note_that_resolves_after_boot(
         node.payment_actually_completed = True
         time.sleep(0.1)  # let a few ticks run
 
-    assert client.get(f"/w?k1={k1}").json()["status"] == "ERROR"  # burned by then
+    assert client.get(f"/w?k1={k1}").json()["maxWithdrawable"] == 0  # burned by then
 
 
 def test_periodic_monitor_survives_a_reconcile_failure(client: TestClient, node: FakeNode, monkeypatch):

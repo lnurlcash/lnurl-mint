@@ -44,10 +44,10 @@ def test_valid_comment_credits_the_note_under_the_secret_not_the_preimage(client
     assert data["maxWithdrawable"] == VALUE
 
     # ...never under the raw preimage, which played no further role
-    assert client.get(f"/w?k1={preimage}").json() == {"status": "ERROR", "reason": "Unknown note."}
+    assert client.get(f"/w?k1={preimage}").json() == {"status": "ERROR", "reason": "unknown note"}
     _, h = fresh_secret()
-    r = client.get(f"/w/cb?k1={preimage}&p1={h}").json()
-    assert r == {"status": "ERROR", "reason": "Invalid or already spent k1."}
+    r = client.post("/w/cb", data={"k1": preimage, "p": h}).json()
+    assert r == {"status": "ERROR", "reason": "unknown note"}
 
 
 def test_valid_comment_note_redeems_normally_by_secret(client: TestClient, node: FakeNode):
@@ -56,7 +56,7 @@ def test_valid_comment_note_redeems_normally_by_secret(client: TestClient, node:
     node.settled.add(sha256(node.last_preimage).hexdigest())
 
     _, h = fresh_secret()
-    r = client.get(f"/w/cb?k1={secret}&p1={h}").json()
+    r = client.post("/w/cb", data={"k1": secret, "p": h}).json()
     assert r["status"] == "OK", r
     assert notes.note_amount(bearer_id(h)) == VALUE
 
@@ -109,8 +109,10 @@ def test_informational_get_lazily_settles_a_comment_protected_mint_without_verif
 def test_unsettled_comment_protected_mint_is_not_yet_a_note(client: TestClient, node: FakeNode):
     secret, comment = fresh_secret()
     client.get(f"/p/cb?amount={VALUE}&comment={comment}")
-    # not settled - the fake node hasn't been told this payment_hash paid
-    assert client.get(f"/w?k1={secret}").json() == {"status": "ERROR", "reason": "Unknown note."}
+    # not settled - the fake node hasn't been told this payment_hash paid:
+    # named by an open mint invoice, the note is pending, worth 0 (LUD-25)
+    data = client.get(f"/w?k1={secret}").json()
+    assert data["maxWithdrawable"] == 0 and "c" not in data["lnurlcash"]
 
 
 def test_comment_colliding_with_an_outstanding_note_is_rejected(client: TestClient, node: FakeNode, mint_note):
@@ -133,8 +135,11 @@ def test_comment_colliding_with_another_pending_mint_is_rejected(client: TestCli
     first = client.get(f"/p/cb?amount={VALUE}&comment={comment}")
     assert first.json()["pr"]
 
-    second = client.get(f"/p/cb?amount={VALUE}&comment={comment}")
-    assert second.json() == {"status": "ERROR", "reason": "already in use"}
+    # LUD-25: the same request again is a retry, answered with its invoice;
+    # another amount for the same note is "pending"
+    assert client.get(f"/p/cb?amount={VALUE}&comment={comment}").json() == first.json()
+    second = client.get(f"/p/cb?amount={VALUE + 1000}&comment={comment}")
+    assert second.json() == {"status": "ERROR", "reason": "pending"}
 
 
 def test_comment_protected_note_can_split_rotate_and_merge_like_any_other(client: TestClient, node: FakeNode):
@@ -144,7 +149,7 @@ def test_comment_protected_note_can_split_rotate_and_merge_like_any_other(client
 
     _, h = fresh_secret()
     _, h2 = fresh_secret()
-    r = client.get(f"/w/cb?k1={secret}&p1={h}&p2={h2}&amount=5000").json()
+    r = client.post("/w/cb", data={"k1": secret, "p": [h, h2], "amount": 5000}).json()
     assert r["status"] == "OK", r
     assert notes.note_amount(bearer_id(h)) == 5000
     assert notes.note_amount(bearer_id(h2)) == VALUE - 5000
