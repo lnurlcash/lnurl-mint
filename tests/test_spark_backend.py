@@ -20,6 +20,7 @@ breez = pytest.importorskip("breez_sdk_spark")
 
 import lnurl_mint.node as node_module  # noqa: E402
 import lnurl_mint.spark as spark_module  # noqa: E402
+from lnurl_mint.bech32m import encode_cs1  # noqa: E402
 from lnurl_mint.node import LightningBackendConfig, PaymentFailed  # noqa: E402
 from lnurl_mint.signing import mint_pubkey, sign_note, verify_note  # noqa: E402
 from lnurl_mint.spark import signing_pubkey_hex  # noqa: E402
@@ -539,15 +540,15 @@ def test_sign_message_produces_spec_signatures_locally(spark_sdk):
     # NO sdk call at all - purely local key material, so signing can never
     # fail for network reasons mid-rotate/split/merge (the fake's
     # sign_message would assert if the backend tried the SDK's)
-    message = "LNURLcash:testserver:5000:" + "ab" * 32
+    message = "LNURLcash:testserver:5000:" + "ab" * 32 + ":1800000000"
     assert spark_sdk.user_settings_calls == 0 and spark_sdk.sync_wallet_calls == 0
     r_s, recovery_id = _run(node_module.sign_message(message, SPARK_CONFIG))
     assert spark_sdk.user_settings_calls == 0 and spark_sdk.sync_wallet_calls == 0
     from lnurl_mint.signing import verify_note
 
     pubkey = signing_pubkey_hex(SPARK_CONFIG)
-    signature = (r_s + bytes([recovery_id])).hex()
-    assert verify_note(pubkey, "ab" * 32, "testserver", 5000, signature)
+    cs1 = encode_cs1(5000, r_s + bytes([recovery_id]), 1800000000)
+    assert verify_note(pubkey, "ab" * 32, "testserver", cs1) == 1800000000
 
     # RFC6979: deterministic nonces - the same message always signs identically
     again = _run(node_module.sign_message(message, SPARK_CONFIG))
@@ -572,9 +573,11 @@ def test_signing_key_is_derived_from_the_mnemonic():
 
 def test_sign_note_end_to_end_against_verify_note(spark_sdk):
     h = urandom(32).hex()
-    signature = _run(sign_note(h, "testserver", 5000, SPARK_CONFIG))
-    assert signature is not None
-    assert verify_note(signing_pubkey_hex(SPARK_CONFIG), h, "testserver", 5000, signature)
+    signed = _run(sign_note(h, "testserver", 5000, SPARK_CONFIG))
+    assert signed is not None
+    signature, t = signed
+    cs1 = encode_cs1(5000, signature, t)
+    assert verify_note(signing_pubkey_hex(SPARK_CONFIG), h, "testserver", cs1) == t
 
 
 def test_mint_pubkey_advertises_the_derived_key(spark_sdk):
