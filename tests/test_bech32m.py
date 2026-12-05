@@ -61,30 +61,35 @@ def test_a_cx1_whose_p_is_no_point_or_the_old_shape_is_refused():
 
 
 def test_a_cs1_with_a_recovery_id_above_3_is_refused():
-    assert bech32m.decode_cs1(bech32m.encode_cs1(1000, urandom(64) + b"\x04")) is None
+    assert bech32m.decode_cs1(bech32m.encode_cs1(1000, urandom(64) + b"\x04", 1800000000)) is None
 
 
-@pytest.mark.parametrize("amount_msat", [0, 1, 1000, 21000, 5000, 100_000_000])
+@pytest.mark.parametrize("amount_msat", [1, 1000, 21000, 5000, 100_000_000])
 def test_cs1_roundtrip_carries_the_amount_in_its_hrp(amount_msat):
     """cs1, unlike its siblings, folds amount_msat into its own HRP (BOLT-11
-    style) rather than needing it supplied alongside the certificate - see
-    25.md's Encoding."""
+    style) rather than needing it supplied alongside the certificate, and
+    its payload carries the time it was signed at - see 25.md's Encoding."""
     sig = _cs1_payload()
-    encoded = bech32m.encode_cs1(amount_msat, sig)
+    encoded = bech32m.encode_cs1(amount_msat, sig, 1800000000)
     assert encoded.startswith("cs")
-    assert bech32m.decode_cs1(encoded) == (amount_msat, sig)
+    assert bech32m.decode_cs1(encoded) == (amount_msat, sig, 1800000000)
+
+
+def test_a_cs1_of_zero_msat_is_never_encoded():
+    with pytest.raises(ValueError):
+        bech32m.encode_cs1(0, _cs1_payload(), 1800000000)
 
 
 def test_encoded_lengths_match_the_spec():
     """25.md's Encoding section states each prefix's exact total length."""
     assert len(bech32m.encode_cp1(urandom(32))) == 61
     assert len(bech32m.encode_cx1(_cx1_payload())) == 113
-    # cs1's total length is no longer fixed - it grows with the number of
-    # digits its amount needs (its HRP is "cs" + amount + multiplier, see
-    # encode_cs1) - but the example the spec itself gives, "cs10n<...>" for
-    # 1000 msat, is exactly 116 characters: 5-char HRP + 1-char separator +
-    # 104 data symbols + 6-char checksum.
-    assert len(bech32m.encode_cs1(1000, urandom(65))) == 116
+    # cs1's total length is not fixed - it grows with the number of digits
+    # its amount needs (its HRP is "cs" + amount + multiplier, see
+    # encode_cs1) - but "cs10n<...>" for 1000 msat is exactly 123
+    # characters: 5-char HRP + 1-char separator + 111 data symbols for its
+    # 69-byte payload + 6-char checksum.
+    assert len(bech32m.encode_cs1(1000, urandom(65), 1800000000)) == 123
 
 
 def test_wrong_length_raises_on_encode():
@@ -109,7 +114,7 @@ def test_corrupted_checksum_is_rejected():
 
 def test_exceeds_bip173_length_limit_but_still_decodes():
     """25.md explicitly departs from BIP-173's ~90-character segwit-address
-    cap for cs1/cx1 (116/113 chars) - bech32_decode from the `bech32`
+    cap for cs1/cx1 (123/113 chars) - bech32_decode from the `bech32`
     dependency enforces that cap and would reject these, which is exactly
     why bech32m.decode reimplements the length check itself."""
     cx1 = bech32m.encode_cx1(_cx1_payload())

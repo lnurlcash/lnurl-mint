@@ -126,13 +126,13 @@ def test_t2_routing_node_race_p_alone_is_sufficient(client: TestClient, mint_not
 
     # ATTACKER (any routing hop, holding only P): rotate immediately
     _, attacker_h = fresh_secret()
-    r = client.get(f"/w/cb?k1={k1}&p1={attacker_h}").json()
+    r = client.post("/w/cb", data={"k1": k1, "p": attacker_h}).json()
     assert r["status"] == "OK"  # ATTACK SUCCEEDS in the no-comment fallback
     assert notes.note_amount(bearer_id(attacker_h)) == VALUE
 
     # the legitimate payer arrives a moment later with the same P - too late
     _, victim_h = fresh_secret()
-    r = client.get(f"/w/cb?k1={k1}&p1={victim_h}").json()
+    r = client.post("/w/cb", data={"k1": k1, "p": victim_h}).json()
     assert r == {"status": "ERROR", "reason": "already in use"}
 
 
@@ -152,13 +152,13 @@ def test_t2b_comment_protected_note_defeats_the_routing_node_race(client: TestCl
     # ATTACKER (any routing hop, holding only P): rotating with it fails -
     # P never became this note's k1
     _, attacker_h = fresh_secret()
-    r = client.get(f"/w/cb?k1={p}&p1={attacker_h}").json()
-    assert r == {"status": "ERROR", "reason": "Invalid or already spent k1."}
+    r = client.post("/w/cb", data={"k1": p, "p": attacker_h}).json()
+    assert r == {"status": "ERROR", "reason": "unknown note"}
     assert notes.note_amount(bearer_id(attacker_h)) is None
 
     # the legitimate payer's own held secret redeems the note, no race at all
     _, victim_h = fresh_secret()
-    r = client.get(f"/w/cb?k1={victim_secret}&p1={victim_h}").json()
+    r = client.post("/w/cb", data={"k1": victim_secret, "p": victim_h}).json()
     assert r["status"] == "OK", r
     assert notes.note_amount(bearer_id(victim_h)) == VALUE
 
@@ -184,7 +184,7 @@ def test_t3_informational_poll_leaks_the_live_note(client: TestClient, mint_note
 
     # ATTACKER, reading the logged URL afterward: replay the k1
     _, attacker_h = fresh_secret()
-    r = client.get(f"/w/cb?k1={k1}&p1={attacker_h}").json()
+    r = client.post("/w/cb", data={"k1": k1, "p": attacker_h}).json()
     assert r["status"] == "OK"  # ATTACK SUCCEEDS today
     assert notes.note_amount(bearer_id(attacker_h)) == VALUE
 
@@ -197,13 +197,13 @@ def test_t4_callback_log_replay_fails_control(client: TestClient, mint_note):
     problem.)"""
     k1 = mint_note(VALUE)
     new_k1, h = fresh_secret()
-    r = client.get(f"/w/cb?k1={k1}&p1={h}").json()
+    r = client.post("/w/cb", data={"k1": k1, "p": h}).json()
     assert r["status"] == "OK"
     assert notes.note_amount(k1_id(new_k1)) == VALUE
 
     # ATTACKER, reading the logged callback URL after the fact: replay it
     _, attacker_h = fresh_secret()
-    r = client.get(f"/w/cb?k1={k1}&p1={attacker_h}").json()
+    r = client.post("/w/cb", data={"k1": k1, "p": attacker_h}).json()
     assert r == {"status": "ERROR", "reason": "already in use"}
     assert notes.note_amount(bearer_id(h)) == VALUE  # the rotated note is untouched
 
@@ -219,7 +219,7 @@ def test_t5_note_at_rest_is_cash_control(client: TestClient, mint_note):
 
     # FINDER of the URL, whoever and wherever they are: spend it
     _, finder_h = fresh_secret()
-    r = client.get(f"/w/cb?k1={k1}&p1={finder_h}").json()
+    r = client.post("/w/cb", data={"k1": k1, "p": finder_h}).json()
     assert r["status"] == "OK"
     assert notes.note_amount(bearer_id(finder_h)) == VALUE
 
@@ -234,7 +234,7 @@ def test_t6_operator_can_link_rotate_to_later_spend(client: TestClient, mint_not
     scorecard's E column can't be claimed for free by the other options."""
     k1 = mint_note(VALUE)
     new_k1, h = fresh_secret()
-    r = client.get(f"/w/cb?k1={k1}&p1={h}").json()
+    r = client.post("/w/cb", data={"k1": k1, "p": h}).json()
     assert r["status"] == "OK"
 
     # the mint's storage key for the new note is verbatim the h it was
@@ -244,7 +244,7 @@ def test_t6_operator_can_link_rotate_to_later_spend(client: TestClient, mint_not
 
     # ...so a later spend of new_k1 matches the recorded h one-to-one
     _, h2 = fresh_secret()
-    r = client.get(f"/w/cb?k1={new_k1}&p1={h2}").json()
+    r = client.post("/w/cb", data={"k1": new_k1, "p": h2}).json()
     assert r["status"] == "OK"
 
 

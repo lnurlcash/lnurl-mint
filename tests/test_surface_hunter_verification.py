@@ -37,7 +37,7 @@ from fastapi.testclient import TestClient
 from lnurl_mint.config import settings
 from lnurl_mint.db import notes
 from lnurl_mint.router import _min_sendable_msat
-from tests.conftest import FakeNode, bearer_id, fresh_secret, k1_id
+from tests.conftest import FakeNode, bearer_id, fresh_secret, k1_id, verify_path
 
 
 def test_p3_rotate_onto_pending_mint_is_rejected(client: TestClient, node: FakeNode, mint_note):
@@ -54,8 +54,8 @@ def test_p3_rotate_onto_pending_mint_is_rejected(client: TestClient, node: FakeN
     assert notes.pending_mint(victim_ph) is not None
 
     # the squat is rejected atomically - nothing planted, nothing burned
-    resp = client.get(f"/w/cb?k1={attacker_k1}&p1={victim_comment}")
-    assert resp.json() == {"status": "ERROR", "reason": "already in use"}, resp.text
+    resp = client.post("/w/cb", data={"k1": attacker_k1, "p": victim_comment})
+    assert resp.json() == {"status": "ERROR", "reason": "pending"}, resp.text
     assert notes.note_amount(bearer_id(victim_comment)) is None
     attacker_id = k1_id(attacker_k1)
     assert notes.note_amount(attacker_id) == 10_000
@@ -90,29 +90,27 @@ def test_p1b_verify_is_harmless_once_comment_protection_is_used(client: TestClie
     monkeypatch.setattr(settings, "verify_enabled", True)
     secret, comment = fresh_secret()
     resp = client.get(f"/p/cb?amount=50000&comment={comment}")
-    assert resp.json().get("verify")
+    verify = resp.json()["verify"]
     victim_preimage = node.last_preimage
     payment_hash = sha256(victim_preimage).hexdigest()
     node.settled.add(payment_hash)
 
-    stolen = client.get(f"/verify/{payment_hash}").json()
+    stolen = client.get(verify_path(verify)).json()
     assert stolen["settled"] is True
     assert stolen["preimage"] == victim_preimage.hex()
 
     # the stolen preimage redeems nothing - it was never the note's k1
     _, attacker_h = fresh_secret()
-    rotate = client.get(f"/w/cb?k1={stolen['preimage']}&p1={attacker_h}")
-    assert rotate.json() == {"status": "ERROR", "reason": "Invalid or already spent k1."}
+    rotate = client.post("/w/cb", data={"k1": stolen["preimage"], "p": attacker_h})
+    assert rotate.json() == {"status": "ERROR", "reason": "unknown note"}
 
     # only the WALLET-held secret does
     _, victim_h = fresh_secret()
-    rotate = client.get(f"/w/cb?k1={secret}&p1={victim_h}")
+    rotate = client.post("/w/cb", data={"k1": secret, "p": victim_h})
     assert rotate.json()["status"] == "OK", rotate.text
 
 
-def test_p2_rpc_amplification_getinfo_now_cached_mint_pubkey_still_not(
-    client: TestClient, node: FakeNode, mint_note, monkeypatch
-):
+def test_p2_rpc_amplification_getinfo_is_cached(client: TestClient, node: FakeNode, mint_note, monkeypatch):
     # verify must be served at all for its RPC cost to be exercised
     monkeypatch.setattr(settings, "verify_enabled", True)
     calls = {"info": 0, "settled": 0}
@@ -128,13 +126,11 @@ def test_p2_rpc_amplification_getinfo_now_cached_mint_pubkey_still_not(
 
     import lnurl_mint.node as node_module
     import lnurl_mint.router as router_module
-    import lnurl_mint.signing as signing_module
 
     # node.cached_fetch_node_info (GET /, frontend.py) reaches the fake via
     # node.py's own module-global fetch_node_info name, not a per-module
     # import like the other RPCs here - see conftest.py's node fixture
     monkeypatch.setattr(node_module, "fetch_node_info", counting_info)
-    monkeypatch.setattr(signing_module, "fetch_node_info", counting_info)
     monkeypatch.setattr(router_module, "is_invoice_settled", counting_settled)
 
     # GET / -> cached (node.cached_fetch_node_info, 1h TTL): only the first
@@ -143,13 +139,12 @@ def test_p2_rpc_amplification_getinfo_now_cached_mint_pubkey_still_not(
     client.get("/")
     assert calls["info"] == 1
 
-    # GET /w on an outstanding note -> mint_pubkey (signing.py) -> a live
-    # getinfo RPC, deliberately uncached, every single time
+    # GET /w on an outstanding note -> mint_pubkey (signing.py), which reads
+    # the same cache now: a node's identity key never changes
     k1 = mint_note(10_000)
     client.get(f"/w?k1={k1}")
-    assert calls["info"] == 2
     client.get(f"/w?k1={k1}")
-    assert calls["info"] == 3
+    assert calls["info"] == 1
 
     # an unsettled pending mint polled via /verify -> 1 RPC per poll, forever
     # (no negative caching even after the node-side invoice would expire) -
@@ -157,11 +152,10 @@ def test_p2_rpc_amplification_getinfo_now_cached_mint_pubkey_still_not(
     # protection (LUD-25) is what gets verify served at all - see
     # router.get_pay_callback.
     _, comment = fresh_secret()
-    client.get(f"/p/cb?amount=50000&comment={comment}")
-    ph = sha256(node.last_preimage).hexdigest()
+    verify = client.get(f"/p/cb?amount=50000&comment={comment}").json()["verify"]
     settled_before = calls["settled"]
     for _ in range(5):
-        r = client.get(f"/verify/{ph}")
+        r = client.get(verify_path(verify))
         assert r.json()["settled"] is False
     assert calls["settled"] == settled_before + 5
 

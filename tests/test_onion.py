@@ -45,7 +45,7 @@ def test_pay_response_uses_onion_url_when_reached_via_onion(client: TestClient, 
     )
     data = response.json()
     assert data["callback"] == f"{ONION}/p/cb"
-    assert data["withdrawLink"] == f"{ONION}/w"
+    assert data["lnurlcash"]["withdrawLink"] == f"{ONION}/w"
 
 
 def test_index_shows_tor_section_when_configured(client: TestClient, monkeypatch):

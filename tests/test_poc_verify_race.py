@@ -27,7 +27,7 @@ from fastapi.testclient import TestClient
 
 from lnurl_mint.config import settings
 from lnurl_mint.db import notes
-from tests.conftest import FakeNode, bearer_id, fake_invoice, fresh_secret, k1_id
+from tests.conftest import FakeNode, bearer_id, fake_invoice, fresh_secret, k1_id, verify_path
 
 
 def test_theft_chain_closed_at_the_door_comment_is_now_mandatory(client: TestClient, node: FakeNode, monkeypatch):
@@ -66,7 +66,7 @@ def test_theft_chain_closed_because_comment_makes_the_preimage_harmless(
 
     # ATTACKER: verify is served (comment protection was used) and does
     # disclose the preimage...
-    r = client.get(f"/verify/{victim_ph}")
+    r = client.get(verify_path(resp.json()["verify"]))
     body = r.json()
     assert body["settled"] is True
     stolen_preimage = body["preimage"]
@@ -74,14 +74,14 @@ def test_theft_chain_closed_because_comment_makes_the_preimage_harmless(
 
     # ...but it redeems nothing - it was never the note's k1 to begin with
     _, attacker_h = fresh_secret()
-    r = client.get(f"/w/cb?k1={stolen_preimage}&p1={attacker_h}")
-    assert r.json() == {"status": "ERROR", "reason": "Invalid or already spent k1."}
+    r = client.post("/w/cb", data={"k1": stolen_preimage, "p": attacker_h})
+    assert r.json() == {"status": "ERROR", "reason": "unknown note"}
     assert notes.note_amount(bearer_id(attacker_h)) is None
 
     # only the victim's own held secret redeems the note, at their leisure -
     # no race to win, since nobody else ever had anything that worked
     _, victim_h = fresh_secret()
-    r = client.get(f"/w/cb?k1={victim_secret}&p1={victim_h}")
+    r = client.post("/w/cb", data={"k1": victim_secret, "p": victim_h})
     assert r.json()["status"] == "OK", r.text
     assert notes.note_amount(bearer_id(victim_h)) == 50_000
 
@@ -110,15 +110,16 @@ def test_melt_direction_verify_is_harmless(client: TestClient, node: FakeNode, m
     # victim melts their note into an external invoice
     melt_invoice = fake_invoice(50_000)
     melt_ph = bolt11.decode(melt_invoice).payment_hash
-    r = client.get(f"/w/cb?k1={k1}&pr={melt_invoice}")
+    r = client.get("/w/cb", params={"k1": k1, "pr": melt_invoice})
     assert r.json()["status"] == "OK", r.text
+    melt_verify = verify_path(r.json()["verify"])
     # note burned (background payment succeeded in FakeNode)
     assert notes.note_amount(note_id) is None
     assert notes.note_spent(note_id) is True
 
     # attacker polls the melt's verify once it completes
     node.payment_actually_completed = True
-    r = client.get(f"/verify/{melt_ph}")
+    r = client.get(melt_verify)
     body = r.json()
     assert body["settled"] is True
     melt_preimage = body["preimage"]
@@ -133,11 +134,11 @@ def test_melt_direction_verify_is_harmless(client: TestClient, node: FakeNode, m
     assert notes.note_amount(melt_ph) is None
     assert notes.mint_pr(melt_ph) is None
     _, attacker_h = fresh_secret()
-    r = client.get(f"/w/cb?k1={melt_preimage}&p1={attacker_h}")
-    assert r.json() == {"status": "ERROR", "reason": "Invalid or already spent k1."}
+    r = client.post("/w/cb", data={"k1": melt_preimage, "p": attacker_h})
+    assert r.json() == {"status": "ERROR", "reason": "unknown note"}
     assert notes.note_amount(bearer_id(attacker_h)) is None
     # and the original note's secret is equally dead (already burned)
-    r = client.get(f"/w/cb?k1={k1}&p1={attacker_h}")
+    r = client.post("/w/cb", data={"k1": k1, "p": attacker_h})
     assert r.json() == {"status": "ERROR", "reason": "already in use"}
 
 
@@ -158,6 +159,6 @@ def test_verify_disabled_closes_the_hole(client: TestClient, node: FakeNode):
 
     # ...and the victim rotates at human speed, unhurried and unrobbed
     _, victim_h = fresh_secret()
-    r = client.get(f"/w/cb?k1={victim_secret}&p1={victim_h}")
+    r = client.post("/w/cb", data={"k1": victim_secret, "p": victim_h})
     assert r.json()["status"] == "OK", r.text
     assert notes.note_amount(bearer_id(victim_h)) == 50_000

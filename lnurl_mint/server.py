@@ -2,9 +2,9 @@ import asyncio
 import contextlib
 import logging
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Awaitable, Callable
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 
@@ -220,6 +220,23 @@ app = FastAPI(
 # here silently passed every existing GET-based check while still 400-ing
 # any browser's DELETE preflight).
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+
+@app.middleware("http")
+async def _lnurl_headers(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+    """LUD-25/26: every answer carries Access-Control-Allow-Origin: *, not
+    only the ones CORSMiddleware sees an Origin header on - a swap's and a
+    registration's form POST are MUSTs, since a browser WALLET's no-preflight
+    POST must be able to read its answer. The withdraw endpoint, its callback
+    and an internal transfer carry spends: no cache, browser or proxy may
+    keep their answers (Cache-Control: no-store)."""
+    response = await call_next(request)
+    response.headers.setdefault("Access-Control-Allow-Origin", "*")
+    path = request.url.path
+    if path in ("/w", "/w/cb") or (request.method == "POST" and path.startswith("/p/")):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
 
 app.include_router(router)
 app.include_router(frontend_router)

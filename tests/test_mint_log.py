@@ -58,7 +58,7 @@ def test_melt_logs_amount_and_routing_fee_on_the_happy_path(
 
     k1 = mint_note(5000)
     pr = fake_invoice(5000)
-    assert client.get(f"/w/cb?k1={k1}&pr={pr}").json() == {"status": "OK"}
+    assert client.get("/w/cb", params={"k1": k1, "pr": pr}).json()["status"] == "OK"
 
     logged = log_path.read_text()
     assert "MELT" in logged
@@ -78,7 +78,7 @@ def test_melt_logs_amount_with_unknown_fee_when_confirmed_via_status_check(
 
     k1 = mint_note(5000)
     pr = fake_invoice(5000)
-    assert client.get(f"/w/cb?k1={k1}&pr={pr}").json() == {"status": "OK"}
+    assert client.get("/w/cb", params={"k1": k1, "pr": pr}).json()["status"] == "OK"
 
     logged = log_path.read_text()
     assert "MELT" in logged
@@ -94,9 +94,9 @@ def test_reconcile_logs_amount_when_confirming_a_stuck_melt(
     node.is_payment_complete_raises = True
     k1 = mint_note(5000)
     pr = fake_invoice(5000)
-    client.get(f"/w/cb?k1={k1}&pr={pr}")
+    client.get("/w/cb", params={"k1": k1, "pr": pr})
     _, h = fresh_secret()
-    assert client.get(f"/w/cb?k1={k1}&p1={h}").json() == {"status": "ERROR", "reason": "pending"}
+    assert client.post("/w/cb", data={"k1": k1, "p": h}).json() == {"status": "ERROR", "reason": "pending"}
 
     node.is_payment_complete_raises = False
     node.payment_actually_completed = True

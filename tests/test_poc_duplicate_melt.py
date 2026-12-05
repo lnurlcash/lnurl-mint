@@ -31,44 +31,38 @@ def test_second_melt_into_the_same_invoice_is_rejected(client: TestClient, node:
     pr = fake_invoice(VALUE)
 
     # the first melt pays the invoice normally
-    res = client.get(f"/w/cb?k1={k1_a}&pr={pr}")
+    res = client.get("/w/cb", params={"k1": k1_a, "pr": pr})
     assert res.json()["status"] == "OK", res.text
     assert node.paid == [pr]
 
     # a second melt into the SAME invoice: previously this burned k1_b's
     # note against the first payment without any funds moving - now
     # rejected before anything is reserved
-    res = client.get(f"/w/cb?k1={k1_b}&pr={pr}")
+    res = client.get("/w/cb", params={"k1": k1_b, "pr": pr})
     assert res.json()["status"] == "ERROR"
     assert "already used" in res.json()["reason"]
     assert node.paid == [pr]  # no second payment attempt at all
 
     # note B is untouched - still fully spendable
     _, h = fresh_secret()
-    res = client.get(f"/w/cb?k1={k1_b}&p1={h}")
+    res = client.post("/w/cb", data={"k1": k1_b, "p": h})
     assert res.json()["status"] == "OK", res.text
 
 
-def test_failed_melt_retry_needs_a_fresh_invoice(client: TestClient, node: FakeNode, mint_note):
-    """The guard's trade-off, pinned honestly: a melt that failed cleanly
-    (no route - note restored) CAN be retried, but only with a fresh
-    invoice, since the melts row recorded for LUD-25 verify stays."""
+def test_a_failed_melt_may_melt_into_the_same_invoice_again(client: TestClient, node: FakeNode, mint_note):
+    """LUD-25: once a melt failed and restored its note, the same note may
+    be melted into the same pr again - a new melt, with a new verify. The
+    guard only refuses an invoice another melt is paying or paid."""
     k1 = mint_note(VALUE)
-    stale_pr, fresh_pr = fake_invoice(VALUE), fake_invoice(VALUE)
+    pr = fake_invoice(VALUE)
 
     node.fail_reason = "Could not find a route to pay this invoice."
-    res = client.get(f"/w/cb?k1={k1}&pr={stale_pr}")
-    assert res.json()["status"] == "OK", res.text  # OK per spec, then fails async
+    first = client.get("/w/cb", params={"k1": k1, "pr": pr}).json()
+    assert first["status"] == "OK", first  # OK per spec, then fails async
     node.fail_reason = None
     # restored after the confirmed failure - the note itself is fine
-    assert client.get(f"/w?k1={k1}").json().get("tag") == "withdrawRequest"
+    assert client.get(f"/w?k1={k1}").json()["maxWithdrawable"] == VALUE
 
-    # same invoice again: rejected - the payment hash is already recorded
-    res = client.get(f"/w/cb?k1={k1}&pr={stale_pr}")
-    assert res.json()["status"] == "ERROR"
-    assert "already used" in res.json()["reason"]
-
-    # a fresh invoice for the same amount: melts normally
-    res = client.get(f"/w/cb?k1={k1}&pr={fresh_pr}")
-    assert res.json()["status"] == "OK", res.text
-    assert node.paid == [fresh_pr]
+    again = client.get("/w/cb", params={"k1": k1, "pr": pr}).json()
+    assert again["status"] == "OK" and again["verify"] != first["verify"]
+    assert node.paid == [pr]

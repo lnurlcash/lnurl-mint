@@ -81,7 +81,7 @@ def test_base_url_setting_overrides_request_url(client: TestClient, monkeypatch)
 
     pay = client.get(f"/.well-known/lnurlp/{settings.username}").json()
     assert pay["callback"] == "https://mint.example/p/cb"
-    assert pay["withdrawLink"] == "https://mint.example/w"
+    assert pay["lnurlcash"]["withdrawLink"] == "https://mint.example/w"
     assert f"{settings.username}@mint.example" in pay["metadata"]
 
 
@@ -95,7 +95,7 @@ def test_lnurl_encode_roundtrip():
 def test_lightning_address_serves_the_pay_request(client: TestClient):
     data = client.get(f"/.well-known/lnurlp/{settings.username}").json()
     assert data["tag"] == "payRequest"
-    assert data["withdrawLink"] == "http://testserver/w"
+    assert data["lnurlcash"]["withdrawLink"] == "http://testserver/w"
     assert f'["text/identifier", "{settings.username}@testserver"]' in data["metadata"]
 
 
@@ -112,7 +112,7 @@ def test_lightning_address_serves_the_reserved_bare_domain_username(client: Test
     # confirmed, not a different-looking identity
     data = client.get("/.well-known/lnurlp/_").json()
     assert data["tag"] == "payRequest"
-    assert data["withdrawLink"] == "http://testserver/w"
+    assert data["lnurlcash"]["withdrawLink"] == "http://testserver/w"
     assert '["text/identifier", "_@testserver"]' in data["metadata"]
 
 

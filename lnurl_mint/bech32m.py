@@ -1,6 +1,7 @@
+import re
+
 from bech32 import CHARSET, bech32_decode, bech32_hrp_expand, bech32_polymod, convertbits
-from bolt11.exceptions import Bolt11AmountInvalidException
-from bolt11.utils import amount_to_msat, msat_to_amount
+from bolt11.utils import msat_to_amount
 from coincurve import PublicKey
 
 # LUD-25 Encoding: cp1/ck1/cw1/cs1/cx1 are BIP-350 bech32m (not classic
@@ -83,30 +84,59 @@ def _fixed_length_codec(hrp: str, length: int) -> tuple:
 encode_cp1, decode_cp1 = _fixed_length_codec("cp", 32)
 
 
-# cs1<sig>: a 65-byte recoverable signature, produced by SERVICE - an
-# issuance certificate, never a spend authorization on its own. Unlike
-# cp1/cx1, its HRP is not a fixed 2-char one: it carries the
-# certificate's own amount_msat the same way a BOLT-11 invoice's HRP folds
-# in its amount (e.g. "cs10n" for 1000 msat) - decoded/encoded via BOLT-11's
-# own amount<>multiplier rules (bolt11.utils), unchanged here per 25.md's
-# Encoding - so a verifier reads the amount straight off the certificate,
-# nothing needs to travel alongside it. That variable-width HRP is why cs1
-# can't reuse _fixed_length_codec (built for a fixed 2-char one).
-def encode_cs1(amount_msat: int, signature: bytes) -> str:
+# cs1<sig || t>: a 65-byte recoverable signature and the u32 time it was
+# signed at, produced by SERVICE - an issuance certificate, never a spend
+# authorization on its own. Unlike cp1/cx1, its HRP is not a fixed 2-char
+# one: it carries the certificate's own amount_msat the same way a BOLT-11
+# invoice's HRP folds in its amount (e.g. "cs10n" for 1000 msat) -
+# decoded/encoded via BOLT-11's own amount<>multiplier rules (bolt11.utils),
+# per 25.md's Encoding - so a verifier reads the amount straight off the
+# certificate, nothing needs to travel alongside it. That variable-width HRP
+# is why cs1 can't reuse _fixed_length_codec (built for a fixed 2-char one).
+CS1_PAYLOAD_BYTES = 69
+
+
+def encode_cs1(amount_msat: int, signature: bytes, t: int) -> str:
+    """`cs<amount>1...` over r || s || recovery-id || u32 t (LUD-25's
+    Encoding): `signature` is the 65-byte recoverable signature, `t` the
+    Unix time it was signed at."""
     if len(signature) != 65:
-        raise ValueError(f"cs1... payload must be 65 bytes, got {len(signature)}")
-    return encode(f"cs{msat_to_amount(amount_msat)}", signature)
+        raise ValueError(f"cs1... signature must be 65 bytes, got {len(signature)}")
+    if amount_msat < 1:
+        raise ValueError("cs1... amount must be a positive whole number of msat")
+    return encode(f"cs{msat_to_amount(amount_msat)}", signature + t.to_bytes(4, "big"))
 
 
-def decode_cs1(s: str) -> tuple[int, bytes] | None:
-    """Inverse of encode_cs1: (amount_msat, signature), or None on any
-    malformed input - missing/unparsable "cs<amount>" HRP, bad checksum, or
-    a non-65-byte payload - never raises, same contract as decode() above.
-    Reimplements decode()'s body rather than calling it: that function
-    matches against one fixed, already-known `hrp`, but here the HRP itself
-    (specifically, the amount encoded in it) is exactly what's being
-    recovered, so it has to be split out of `s` before the checksum can
-    even be verified against it."""
+# BOLT-11's multipliers, as picobitcoin per unit of each: an amount is
+# decoded exactly here rather than with bolt11.utils.amount_to_msat, which
+# truncates a sub-millisatoshi pico amount ("cs15p") instead of refusing it
+_PICO_PER_UNIT = {"": 10**12, "m": 10**9, "u": 10**6, "n": 10**3, "p": 1}
+_CS1_AMOUNT = re.compile(r"^([0-9]+)([munp]?)$")
+
+
+def _cs1_amount_msat(amount: str) -> int | None:
+    """The amount a cs1 human-readable part carries, decoded per BOLT-11:
+    a positive whole number of millisatoshis, else None - a missing amount,
+    zero and any sub-millisatoshi value are refused (LUD-25's Encoding)."""
+    match = _CS1_AMOUNT.match(amount)
+    if match is None:
+        return None
+    pico = int(match.group(1)) * _PICO_PER_UNIT[match.group(2)]
+    # 1 msat is 10 picobitcoin
+    if pico == 0 or pico % 10:
+        return None
+    return pico // 10
+
+
+def decode_cs1(s: str) -> tuple[int, bytes, int] | None:
+    """Inverse of encode_cs1: (amount_msat, signature, t), or None on any
+    malformed input - missing/unparsable "cs<amount>" HRP, bad checksum, a
+    payload of any length but 69 bytes, or a recovery-id above 3 - never
+    raises, same contract as decode() above. Reimplements decode()'s body
+    rather than calling it: that function matches against one fixed,
+    already-known `hrp`, but here the HRP itself (specifically, the amount
+    encoded in it) is exactly what's being recovered, so it has to be split
+    out of `s` before the checksum can even be verified against it."""
     if any(ord(c) < 33 or ord(c) > 126 for c in s):
         return None
     if s.lower() != s and s.upper() != s:
@@ -118,18 +148,18 @@ def decode_cs1(s: str) -> tuple[int, bytes] | None:
     found_hrp, data_part = s[:pos], s[pos + 1 :]
     if not found_hrp.startswith("cs") or not all(c in CHARSET for c in data_part):
         return None
-    try:
-        amount_msat = int(amount_to_msat(found_hrp[2:]))
-    except Bolt11AmountInvalidException:
+    amount_msat = _cs1_amount_msat(found_hrp[2:])
+    if amount_msat is None:
         return None
     data = [CHARSET.find(c) for c in data_part]
     if not _verify_checksum(found_hrp, data):
         return None
     decoded = convertbits(data[:-6], 5, 8, False)
-    # r || s || recovery-id, the recovery id 0 to 3 (LUD-25's Encoding)
-    if decoded is None or len(decoded) != 65 or decoded[64] > 3:
+    # r || s || recovery-id || u32 t, the recovery id 0 to 3 (LUD-25's Encoding)
+    if decoded is None or len(decoded) != CS1_PAYLOAD_BYTES or decoded[64] > 3:
         return None
-    return amount_msat, bytes(decoded)
+    payload = bytes(decoded)
+    return amount_msat, payload[:65], int.from_bytes(payload[65:], "big")
 
 
 # cx1<chain_code || P>: a share's 65-byte extended public key (LUD-26), P

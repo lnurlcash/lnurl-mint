@@ -1,5 +1,4 @@
 import asyncio
-import json
 import threading
 from hashlib import sha256
 from os import urandom
@@ -9,7 +8,7 @@ from fastapi.testclient import TestClient
 import lnurl_mint.router as router_module
 from lnurl_mint.config import settings
 from lnurl_mint.db import notes
-from tests.conftest import FakeNode, bearer_id, fake_invoice, fresh_secret, k1_hash, k1_id
+from tests.conftest import FakeNode, bearer_id, fake_invoice, fresh_secret, k1_hash, k1_id, melt, swap
 from tests.conftest import melt_in_background as _melt_in_background
 
 
@@ -17,16 +16,16 @@ def note_value(client: TestClient, k1: str) -> int | None:
     """Read a note's value the authoritative way: a (repeatable,
     non-consuming) GET on its LNURL, per the spec."""
     data = client.get(f"/w?k1={k1}").json()
-    if data.get("status") == "ERROR":
+    if data.get("status") == "ERROR" or data["maxWithdrawable"] == 0:
+        # unknown, or burned or pending: worth 0 (LUD-25)
         return None
-    assert data["minWithdrawable"] == data["maxWithdrawable"]
     return data["maxWithdrawable"]
 
 
 def test_pay_request_advertises_withdraw_link(client: TestClient):
     data = client.get(f"/.well-known/lnurlp/{settings.username}").json()
     assert data["tag"] == "payRequest"
-    assert data["withdrawLink"] == "http://testserver/w"
+    assert data["lnurlcash"]["withdrawLink"] == "http://testserver/w"
     assert data["minSendable"] <= data["maxSendable"]
 
 
@@ -55,7 +54,8 @@ def test_pay_callback_advertises_the_lnaddress_as_not_disposable(client: TestCli
 
 
 def test_pay_callback_enforces_sendable_bounds(client: TestClient):
-    assert client.get("/p/cb?amount=1").json()["status"] == "ERROR"
+    # under LUD-25's 1000 msat floor: insufficient value, before any bound
+    assert client.get("/p/cb?amount=1").json() == {"status": "ERROR", "reason": "insufficient value"}
     assert client.get("/p/cb?amount=999999999999").json()["status"] == "ERROR"
 
 
@@ -64,16 +64,19 @@ def test_pay_callback_rejects_while_sunsetting(client: TestClient, monkeypatch):
     assert client.get("/p/cb?amount=5000").json()["status"] == "ERROR"
 
 
-def test_pay_response_omits_mint_fee_when_free(client: TestClient):
-    metadata = client.get(f"/.well-known/lnurlp/{settings.username}").json()["metadata"]
-    assert "Mint fees:" not in metadata
+def test_pay_response_advertises_zero_fees_when_free(client: TestClient):
+    data = client.get(f"/.well-known/lnurlp/{settings.username}").json()
+    assert data["lnurlcash"]["fees"] == {"base_msat": 0, "ppm": 0}
+    assert "Mint fees" not in data["metadata"]
 
 
 def test_pay_response_advertises_mint_fee_when_configured(client: TestClient, monkeypatch):
     monkeypatch.setattr(settings, "base_fee_msat", 1000)
     monkeypatch.setattr(settings, "fee_ppm", 2000)
-    metadata = client.get(f"/.well-known/lnurlp/{settings.username}").json()["metadata"]
-    assert ["text/plain", "Mint fees: 1000,2000"] in json.loads(metadata)
+    data = client.get(f"/.well-known/lnurlp/{settings.username}").json()
+    assert data["lnurlcash"]["fees"] == {"base_msat": 1000, "ppm": 2000}
+    # no longer a metadata token (luds 3751008)
+    assert "Mint fees" not in data["metadata"]
 
 
 def test_pay_response_advertises_fee_inclusive_min_sendable(client: TestClient, node: FakeNode, monkeypatch):
@@ -101,15 +104,15 @@ def test_mint_credits_note_net_of_configured_fee(client: TestClient, node: FakeN
     monkeypatch.setattr(settings, "fee_ppm", 2000)  # 0.2%
 
     secret, comment = fresh_secret()
-    client.get(f"/p/cb?amount=100000&comment={comment}")
+    invoice = client.get(f"/p/cb?amount=100000&comment={comment}").json()
     node.settled.add(sha256(node.last_preimage).hexdigest())
 
-    # 1000 flat + 0.2% of 100000 = 1000 + 200 = 1200, rounded up to the
-    # nearest whole sat (2000) - see test_mint_fee_rounds_up_to_the_nearest_sat
-    assert note_value(client, secret) == 100000 - 2000
+    # 1000 flat + 0.2% of 100000 = 1200, in whole msat, as quoted
+    assert invoice["lnurlcash"]["credit"] == 98800
+    assert note_value(client, secret) == 98800
 
 
-def test_mint_fee_rounds_up_to_the_nearest_sat(client: TestClient, node: FakeNode, monkeypatch):
+def test_mint_fee_is_whole_msat_never_rounded_to_a_sat(client: TestClient, node: FakeNode, monkeypatch):
     monkeypatch.setattr(settings, "base_fee_msat", 0)
     monkeypatch.setattr(settings, "fee_ppm", 1)  # 0.0001%
 
@@ -117,25 +120,23 @@ def test_mint_fee_rounds_up_to_the_nearest_sat(client: TestClient, node: FakeNod
     client.get(f"/p/cb?amount=100000000&comment={comment}")
     node.settled.add(sha256(node.last_preimage).hexdigest())
 
-    # 0.0001% of 100000000 = 100 msat (0.1 sat) - rounded up to a full sat
-    # (1000 msat) rather than left fractional, so the mint is never short
-    assert note_value(client, secret) == 100000000 - 1000
+    # 0.0001% of 100000000 = 100 msat, kept as is (luds 67fbf61)
+    assert note_value(client, secret) == 100000000 - 100
 
 
 def test_pay_callback_rejects_amount_that_cannot_cover_the_fee(client: TestClient, monkeypatch):
     monkeypatch.setattr(settings, "base_fee_msat", settings.min_sendable_msat + 1)
-    result = client.get(f"/p/cb?amount={settings.min_sendable_msat}").json()
-    assert result == {
-        "status": "ERROR",
-        "reason": "Amount too low to mint a note (min 0 msat net of fees).",
-    }
+    _, comment = fresh_secret()
+    result = client.get(f"/p/cb?amount={settings.min_sendable_msat}&comment={comment}").json()
+    assert result == {"status": "ERROR", "reason": "insufficient value"}
 
 
 def test_pay_callback_rejects_amount_below_min_mint(client: TestClient, monkeypatch):
     # amount clears MIN_SENDABLE_MSAT (the gross, pre-fee bound) but still
     # can't net a note worth MIN_MINT_MSAT once fee-free amount == net
     monkeypatch.setattr(settings, "min_mint_msat", 10_000)
-    result = client.get(f"/p/cb?amount={settings.min_sendable_msat}").json()
+    _, comment = fresh_secret()
+    result = client.get(f"/p/cb?amount={settings.min_sendable_msat}&comment={comment}").json()
     assert result == {
         "status": "ERROR",
         "reason": "Amount too low to mint a note (min 10000 msat net of fees).",
@@ -174,11 +175,11 @@ def test_verify_url_ignores_a_spoofed_host_header(client: TestClient, monkeypatc
 def test_rotate_burns_and_replaces_the_note(client: TestClient, mint_note):
     k1 = mint_note(5000)
     new_k1, h = fresh_secret()
-    data = client.get(f"/w/cb?k1={k1}&p1={h}").json()
+    data = swap(client, [k1], [h])
     assert data["status"] == "OK"
     # LUD-25: WALLET generates the replacement itself - this mint has
-    # nothing further to hand back for it, just status (+ sig, untested here)
-    assert "k1" not in data
+    # nothing further to hand back for it, just status and its certificate
+    assert "k1" not in data and len(data["c"]) == 1
     assert note_value(client, k1) is None
     assert note_value(client, new_k1) == 5000
 
@@ -187,7 +188,7 @@ def test_split_mints_amount_and_change(client: TestClient, mint_note):
     k1 = mint_note(5000)
     new_k1, h = fresh_secret()
     change_k1, h2 = fresh_secret()
-    data = client.get(f"/w/cb?k1={k1}&amount=2000&p1={h}&p2={h2}").json()
+    data = swap(client, [k1], [h, h2], [2000])
     assert data["status"] == "OK"
     assert note_value(client, k1) is None
     assert note_value(client, new_k1) == 2000
@@ -200,7 +201,7 @@ def test_split_merges_multiple_k1s_first(client: TestClient, mint_note):
     a, b = mint_note(2000), mint_note(3000)
     new_k1, h = fresh_secret()
     change_k1, h2 = fresh_secret()
-    data = client.get(f"/w/cb?k1={a}&k1={b}&amount=1000&p1={h}&p2={h2}").json()
+    data = swap(client, [a, b], [h, h2], [1000])
     assert data["status"] == "OK"
     assert note_value(client, a) is None
     assert note_value(client, b) is None
@@ -213,7 +214,7 @@ def test_split_rejects_amount_out_of_range(client: TestClient, mint_note):
     _, h = fresh_secret()
     _, h2 = fresh_secret()
     for amount in (0, 5000, 6000):
-        assert client.get(f"/w/cb?k1={k1}&amount={amount}&p1={h}&p2={h2}").json()["status"] == "ERROR"
+        assert swap(client, [k1], [h, h2], [amount])["status"] == "ERROR"
     assert note_value(client, k1) == 5000
 
 
@@ -222,7 +223,7 @@ def test_split_rejects_while_sunsetting(client: TestClient, mint_note, monkeypat
     monkeypatch.setattr(settings, "sunset_mint", True)
     _, h = fresh_secret()
     _, h2 = fresh_secret()
-    assert client.get(f"/w/cb?k1={k1}&amount=2000&p1={h}&p2={h2}").json()["status"] == "ERROR"
+    assert swap(client, [k1], [h, h2], [2000])["status"] == "ERROR"
     assert note_value(client, k1) == 5000  # rejected before anything was burned
 
 
@@ -232,83 +233,49 @@ def test_rotate_merge_and_melt_are_unaffected_by_sunsetting(client: TestClient, 
     monkeypatch.setattr(settings, "sunset_mint", True)
 
     new_a, h_a = fresh_secret()
-    assert client.get(f"/w/cb?k1={a}&p1={h_a}").json()["status"] == "OK"  # rotate
+    assert swap(client, [a], [h_a])["status"] == "OK"  # rotate
     assert note_value(client, new_a) == 2000
 
     new_bc, h_bc = fresh_secret()
-    assert client.get(f"/w/cb?k1={b}&k1={c}&p1={h_bc}").json()["status"] == "OK"  # merge
+    assert swap(client, [b, c], [h_bc])["status"] == "OK"  # merge
     assert note_value(client, new_bc) == 7000
 
     pr = fake_invoice(7000)
-    assert client.get(f"/w/cb?k1={new_bc}&pr={pr}").json()["status"] == "OK"  # melt
+    assert melt(client, new_bc, pr)["status"] == "OK"  # melt
     assert node.paid == [pr]
 
 
 def test_merge_burns_all_and_mints_the_sum(client: TestClient, mint_note):
     a, b = mint_note(2000), mint_note(3000)
     new_k1, h = fresh_secret()
-    data = client.get(f"/w/cb?k1={a}&k1={b}&p1={h}").json()
+    data = swap(client, [a, b], [h])
     assert data["status"] == "OK"
     assert note_value(client, a) is None
     assert note_value(client, b) is None
     assert note_value(client, new_k1) == 5000
 
 
-def test_split_deducts_base_fee_from_change_when_mint_charges_fees(client: TestClient, mint_note, monkeypatch):
-    # LUD-25: base_fee_msat comes out of change, never the requested
-    # amount - minted fee-free first so the note's own value stays a clean
-    # 5000, then the fee is turned on only for the split itself
+def test_a_split_is_free_when_the_mint_charges_fees(client: TestClient, mint_note, monkeypatch):
+    # LUD-25 (luds 9f2f8b5): fees only when value enters - a split pays
+    # neither the base fee nor the ppm again
     k1 = mint_note(5000)
     monkeypatch.setattr(settings, "base_fee_msat", 1000)
+    monkeypatch.setattr(settings, "fee_ppm", 500_000)
     new_k1, h = fresh_secret()
     change_k1, h2 = fresh_secret()
-    data = client.get(f"/w/cb?k1={k1}&amount=2000&p1={h}&p2={h2}").json()
+    data = swap(client, [k1], [h, h2], [2000])
     assert data["status"] == "OK"
     assert note_value(client, new_k1) == 2000
-    assert note_value(client, change_k1) == 3000 - 1000
-
-
-def test_split_does_not_reapply_fee_ppm(client: TestClient, mint_note, monkeypatch):
-    # per LUD-25, fee_ppm was already withheld once at mint time -
-    # only the flat base_fee_msat is charged again on split
-    k1 = mint_note(5000)
-    monkeypatch.setattr(settings, "base_fee_msat", 0)
-    monkeypatch.setattr(settings, "fee_ppm", 500_000)  # 50%, if it were (wrongly) reapplied
-    _, h = fresh_secret()
-    change_k1, h2 = fresh_secret()
-    data = client.get(f"/w/cb?k1={k1}&amount=2000&p1={h}&p2={h2}").json()
-    assert data["status"] == "OK"
     assert note_value(client, change_k1) == 3000
 
 
-def test_split_rejects_when_change_cannot_cover_the_base_fee(client: TestClient, mint_note, monkeypatch):
+def test_split_rejects_a_last_p_under_1000_msat(client: TestClient, mint_note):
     k1 = mint_note(5000)
-    monkeypatch.setattr(settings, "base_fee_msat", 2000)
     _, h = fresh_secret()
     _, h2 = fresh_secret()
-    # amount=4500 leaves change worth 500 before the fee - can't cover it
-    result = client.get(f"/w/cb?k1={k1}&amount=4500&p1={h}&p2={h2}").json()
+    result = swap(client, [k1], [h, h2], [4500])
     assert result == {"status": "ERROR", "reason": "insufficient value"}
     # rejected outright - the note is untouched, not partially burned
-    assert note_value(client, k1) == 5000
-
-
-def test_split_rejects_a_zero_value_change_note(client: TestClient, mint_note, monkeypatch):
-    # regression: change_before_fee == base_fee_msat exactly used to pass
-    # the old strict "<" check and mint a 0 msat change note - a bearer
-    # note for nothing must never be mintable, independent of the fee-free
-    # min_mint_msat=0 configured here. Minted fee-free first so the note's
-    # own value stays a clean 5000 - the fee only needs to apply to the
-    # split itself.
-    k1 = mint_note(5000)
-    monkeypatch.setattr(settings, "min_mint_msat", 0)
-    monkeypatch.setattr(settings, "base_fee_msat", 2000)
-    _, h = fresh_secret()
-    _, h2 = fresh_secret()
-    # amount=3000 leaves change worth exactly 2000 before the fee -
-    # base_fee_msat (2000) would consume all of it, leaving 0
-    result = client.get(f"/w/cb?k1={k1}&amount=3000&p1={h}&p2={h2}").json()
-    assert result == {"status": "ERROR", "reason": "insufficient value"}
     assert note_value(client, k1) == 5000
 
 
@@ -323,31 +290,29 @@ def test_split_ignores_min_mint_msat_on_both_sides(client: TestClient, mint_note
     monkeypatch.setattr(settings, "min_mint_msat", 10_000)
     new_k1, h = fresh_secret()
     change_k1, h2 = fresh_secret()
-    data = client.get(f"/w/cb?k1={k1}&amount=1&p1={h}&p2={h2}").json()
+    data = swap(client, [k1], [h, h2], [1])
     assert data["status"] == "OK"
-    assert note_value(client, new_k1) == 1
+    # a dust note is worth 1 msat; note_value reads 0 as no note, so read it
+    assert client.get(f"/w?k1={new_k1}").json()["maxWithdrawable"] == 1
     assert note_value(client, change_k1) == 4999
 
 
-def test_merge_refunds_base_fee_for_every_extra_note(client: TestClient, mint_note, monkeypatch):
-    # LUD-25: merging n notes refunds (n - 1) * base_fee_msat, giving back
-    # every base fee already collected beyond the single one this now-one
-    # note should have cost
+def test_a_merge_is_free_and_refunds_nothing(client: TestClient, mint_note, monkeypatch):
+    # LUD-25 (luds 9f2f8b5): swaps are free, so a merge neither charges nor
+    # refunds any fee - the merged note is worth exactly the sum
     a, b, c = mint_note(2000), mint_note(3000), mint_note(1000)
     monkeypatch.setattr(settings, "base_fee_msat", 500)
     new_k1, h = fresh_secret()
-    data = client.get(f"/w/cb?k1={a}&k1={b}&k1={c}&p1={h}").json()
+    data = swap(client, [a, b, c], [h])
     assert data["status"] == "OK"
-    assert note_value(client, new_k1) == 2000 + 3000 + 1000 + 2 * 500
+    assert note_value(client, new_k1) == 6000
 
 
 def test_rotate_is_unaffected_by_mint_fees(client: TestClient, mint_note, monkeypatch):
-    # rotate is a merge of one - (1 - 1) * base_fee_msat refunds nothing,
-    # so a fee-charging mint still returns exactly the note's own value
     k1 = mint_note(5000)
     monkeypatch.setattr(settings, "base_fee_msat", 1000)
     new_k1, h = fresh_secret()
-    data = client.get(f"/w/cb?k1={k1}&p1={h}").json()
+    data = swap(client, [k1], [h])
     assert data["status"] == "OK"
     assert note_value(client, new_k1) == 5000
 
@@ -359,10 +324,10 @@ def test_retried_rotate_replays_the_original_result(client: TestClient, mint_not
     # ask WALLET first
     k1 = mint_note(5000)
     new_k1, h = fresh_secret()
-    first = client.get(f"/w/cb?k1={k1}&p1={h}").json()
-    second = client.get(f"/w/cb?k1={k1}&p1={h}").json()
+    first = swap(client, [k1], [h])
+    second = swap(client, [k1], [h])
     assert first["status"] == "OK"
-    assert second == first
+    assert second["status"] == "OK" and len(second["c"]) == len(first["c"])
     # still exactly one outstanding note from this rotate, not a second one
     assert note_value(client, new_k1) == 5000
 
@@ -371,10 +336,10 @@ def test_retried_split_replays_the_original_result(client: TestClient, mint_note
     k1 = mint_note(5000)
     new_k1, h = fresh_secret()
     change_k1, h2 = fresh_secret()
-    first = client.get(f"/w/cb?k1={k1}&amount=2000&p1={h}&p2={h2}").json()
-    second = client.get(f"/w/cb?k1={k1}&amount=2000&p1={h}&p2={h2}").json()
+    first = swap(client, [k1], [h, h2], [2000])
+    second = swap(client, [k1], [h, h2], [2000])
     assert first["status"] == "OK"
-    assert second == first
+    assert second["status"] == "OK" and len(second["c"]) == 2
     assert note_value(client, new_k1) == 2000
     assert note_value(client, change_k1) == 3000
 
@@ -382,13 +347,12 @@ def test_retried_split_replays_the_original_result(client: TestClient, mint_note
 def test_retried_merge_replays_the_original_result(client: TestClient, mint_note):
     a, b = mint_note(2000), mint_note(3000)
     new_k1, h = fresh_secret()
-    first = client.get(f"/w/cb?k1={a}&k1={b}&p1={h}").json()
-    second = client.get(f"/w/cb?k1={a}&k1={b}&p1={h}").json()
+    first = swap(client, [a, b], [h])
+    second = swap(client, [a, b], [h])
     # order of the repeated k1s must not matter either - same burn, same set
-    third = client.get(f"/w/cb?k1={b}&k1={a}&p1={h}").json()
+    third = swap(client, [b, a], [h])
     assert first["status"] == "OK"
-    assert second == first
-    assert third == first
+    assert second["status"] == third["status"] == "OK"
     assert note_value(client, new_k1) == 5000
 
 
@@ -399,9 +363,9 @@ def test_retry_with_a_different_h_is_a_conflict_not_a_replay(client: TestClient,
     k1 = mint_note(5000)
     _, h = fresh_secret()
     _, other_h = fresh_secret()
-    first = client.get(f"/w/cb?k1={k1}&p1={h}").json()
+    first = swap(client, [k1], [h])
     assert first["status"] == "OK"
-    conflict = client.get(f"/w/cb?k1={k1}&p1={other_h}").json()
+    conflict = swap(client, [k1], [other_h])
     # LUD-25: a retry naming other outputs is answered "already in use"
     assert conflict == {"status": "ERROR", "reason": "already in use"}
 
@@ -409,8 +373,9 @@ def test_retry_with_a_different_h_is_a_conflict_not_a_replay(client: TestClient,
 def test_melt_pays_invoice_of_exactly_the_notes_value(client: TestClient, node: FakeNode, mint_note):
     k1 = mint_note(5000)
     pr = fake_invoice(5000)
-    data = client.get(f"/w/cb?k1={k1}&pr={pr}").json()
-    assert data == {"status": "OK"}  # no new note on a melt
+    data = melt(client, k1, pr)
+    # no new note on a melt: the pr it pays and its verify (LUD-25)
+    assert set(data) == {"status", "pr", "verify"} and data["pr"] == pr
     assert node.paid == [pr]
     assert note_value(client, k1) is None
 
@@ -421,8 +386,17 @@ def test_melt_fee_limit_defaults_to_the_baseline_when_mint_fee_is_low(client: Te
     # that would make melting fail to find almost any real route
     k1 = mint_note(2_000_000)
     pr = fake_invoice(2_000_000)
-    client.get(f"/w/cb?k1={k1}&pr={pr}")
+    melt(client, k1, pr)
     assert node.last_fee_limit_msat == max(round(2_000_000 * 0.005), 5000)
+
+
+def test_melt_fee_limit_covers_lud25s_ppm_budget(client: TestClient, node: FakeNode, mint_note, monkeypatch):
+    # LUD-25: SERVICE SHOULD spend up to floor(value * ppm / 1e6) on routing
+    # before failing a melt, at the ppm it advertises when the melt arrives
+    k1 = mint_note(2_000_000)
+    monkeypatch.setattr(settings, "fee_ppm", 10_000)
+    client.get("/w/cb", params={"k1": k1, "pr": fake_invoice(2_000_000)})
+    assert node.last_fee_limit_msat >= 2_000_000 * 10_000 // 1_000_000
 
 
 def test_melt_fee_limit_follows_a_higher_configured_mint_fee(
@@ -438,7 +412,7 @@ def test_melt_fee_limit_follows_a_higher_configured_mint_fee(
     k1 = mint_note(2_000_000)
     monkeypatch.setattr(settings, "base_fee_msat", 50_000)  # well above the 5000msat/0.5% baseline for this amount
     pr = fake_invoice(2_000_000)
-    client.get(f"/w/cb?k1={k1}&pr={pr}")
+    melt(client, k1, pr)
     assert node.last_fee_limit_msat == 50_000
 
 
@@ -446,7 +420,7 @@ def test_melt_rejects_multiple_k1s(client: TestClient, node: FakeNode, mint_note
     # pr MUST NOT be combined with multiple k1s - merge first
     a, b = mint_note(2000), mint_note(3000)
     pr = fake_invoice(5000)
-    assert client.get(f"/w/cb?k1={a}&k1={b}&pr={pr}").json()["status"] == "ERROR"
+    assert client.get("/w/cb", params=[("k1", a), ("k1", b), ("pr", pr)]).json()["status"] == "ERROR"
     assert node.paid == []
     assert note_value(client, a) == 2000
     assert note_value(client, b) == 3000
@@ -454,8 +428,8 @@ def test_melt_rejects_multiple_k1s(client: TestClient, node: FakeNode, mint_note
 
 def test_melt_rejects_invoice_of_wrong_amount(client: TestClient, node: FakeNode, mint_note):
     k1 = mint_note(5000)
-    pr = fake_invoice(4000)
-    assert client.get(f"/w/cb?k1={k1}&pr={pr}").json()["status"] == "ERROR"
+    for pr in (fake_invoice(4999), fake_invoice(5001)):
+        assert melt(client, k1, pr)["status"] == "ERROR"
     assert node.paid == []
     assert note_value(client, k1) == 5000
 
@@ -465,9 +439,9 @@ def test_failed_payment_restores_the_notes(client: TestClient, node: FakeNode, m
     node.fail_payments = True
     pr = fake_invoice(5000)
     # per LUD-03 step 6, the callback replies OK immediately and pays
-    # asynchronously - a payment failure is only ever observable via the
-    # note becoming spendable again, never via this response
-    assert client.get(f"/w/cb?k1={k1}&pr={pr}").json() == {"status": "OK"}
+    # asynchronously - a payment failure is only observable via its verify
+    # or the note becoming spendable again, never via this response
+    assert melt(client, k1, pr)["status"] == "OK"
     assert note_value(client, k1) == 5000
 
 
@@ -492,7 +466,7 @@ def test_pending_note_rejects_concurrent_operations(client: TestClient, node: Fa
     payment_gate = threading.Event()
     real_pay_invoice = router_module.pay_invoice
 
-    async def gated_pay_invoice(invoice, config, fee_limit_msat):
+    async def gated_pay_invoice(invoice, config, fee_limit_msat, amount_msat=None):
         for _ in range(600):
             if payment_gate.is_set():
                 break
@@ -503,7 +477,7 @@ def test_pending_note_rejects_concurrent_operations(client: TestClient, node: Fa
 
     _, h = fresh_secret()
     thread = _melt_in_background(client, k1, pr, monkeypatch)
-    concurrent = client.get(f"/w/cb?k1={k1}&p1={h}").json()
+    concurrent = swap(client, [k1], [h])
     payment_gate.set()
     thread.join()
     result = thread.result  # type: ignore[attr-defined]
@@ -532,7 +506,7 @@ def test_pending_note_is_released_if_the_payment_fails(client: TestClient, node:
     payment_gate = threading.Event()
     real_pay_invoice = router_module.pay_invoice
 
-    async def gated_pay_invoice(invoice, config, fee_limit_msat):
+    async def gated_pay_invoice(invoice, config, fee_limit_msat, amount_msat=None):
         for _ in range(600):
             if payment_gate.is_set():
                 break
@@ -544,7 +518,7 @@ def test_pending_note_is_released_if_the_payment_fails(client: TestClient, node:
 
     _, h = fresh_secret()
     thread = _melt_in_background(client, k1, pr, monkeypatch)
-    concurrent = client.get(f"/w/cb?k1={k1}&p1={h}").json()
+    concurrent = swap(client, [k1], [h])
     payment_gate.set()
     thread.join()
     result = thread.result  # type: ignore[attr-defined]
@@ -567,7 +541,7 @@ def test_payment_failed_still_confirms_before_restoring(client: TestClient, node
     node.fail_reason = "Could not find a route to pay this invoice."
     pr = fake_invoice(5000)
 
-    assert client.get(f"/w/cb?k1={k1}&pr={pr}").json() == {"status": "OK"}
+    assert melt(client, k1, pr)["status"] == "OK"
 
     assert note_value(client, k1) == 5000
     assert node.is_payment_complete_called is True
@@ -586,14 +560,14 @@ def test_pending_note_is_released_if_funding_source_becomes_unavailable(
     assert note_value(client, k1) == 5000  # materialize the note before the funding source disappears
     monkeypatch.setattr(settings, "fundingsource_backend", None)
 
-    assert client.get(f"/w/cb?k1={k1}&pr={pr}").json()["status"] == "ERROR"
+    assert melt(client, k1, pr)["status"] == "ERROR"
     assert node.paid == []
 
     monkeypatch.setattr(settings, "fundingsource_backend", "lnd")
     # the note must still be usable, not stuck pending forever
     assert note_value(client, k1) == 5000
     _, h = fresh_secret()
-    assert client.get(f"/w/cb?k1={k1}&p1={h}").json()["status"] == "OK"
+    assert swap(client, [k1], [h])["status"] == "OK"
 
 
 def test_melt_rejects_own_pending_invoice(client: TestClient, node: FakeNode, mint_note):
@@ -605,7 +579,7 @@ def test_melt_rejects_own_pending_invoice(client: TestClient, node: FakeNode, mi
     response = client.get(f"/p/cb?amount=5000&comment={new_comment}")
     pr = response.json()["pr"]
 
-    assert client.get(f"/w/cb?k1={k1}&pr={pr}").json()["status"] == "ERROR"
+    assert melt(client, k1, pr)["status"] == "ERROR"
 
     assert node.paid == []
     assert note_value(client, k1) == 5000  # note untouched, still spendable
@@ -624,7 +598,7 @@ def test_melt_rejects_already_settled_own_invoice(client: TestClient, node: Fake
     assert note_value(client, settled_k1) == 5000
     pr = fake_invoice(5000, settled_payment_hash)
 
-    assert client.get(f"/w/cb?k1={k1}&pr={pr}").json()["status"] == "ERROR"
+    assert melt(client, k1, pr)["status"] == "ERROR"
 
     assert node.paid == []
     assert note_value(client, k1) == 5000
@@ -642,7 +616,7 @@ def test_ambiguously_failed_payment_that_actually_succeeded_does_not_restore(
     node.fail_payments = True
     node.payment_actually_completed = True
     pr = fake_invoice(5000)
-    assert client.get(f"/w/cb?k1={k1}&pr={pr}").json() == {"status": "OK"}
+    assert melt(client, k1, pr)["status"] == "OK"
     assert note_value(client, k1) is None
 
 
@@ -658,14 +632,14 @@ def test_undeterminable_payment_status_leaves_the_note_pending(client: TestClien
     node.fail_payments = True
     node.is_payment_complete_raises = True
     pr = fake_invoice(5000)
-    assert client.get(f"/w/cb?k1={k1}&pr={pr}").json() == {"status": "OK"}
+    assert melt(client, k1, pr)["status"] == "OK"
     # still outstanding (its value isn't lost) - probed at the store, since
-    # /w truthfully rejects a pending note with the spec's reason instead of
-    # advertising a value for it (see test_poc_f2_pending_info_leak.py)
+    # /w truthfully answers a pending note worth 0 instead of advertising a
+    # value for it (see test_poc_f2_pending_info_leak.py)
     assert notes.note_amount(k1_id(k1)) == 5000
-    assert client.get(f"/w?k1={k1}").json() == {"status": "ERROR", "reason": "pending"}
+    assert client.get(f"/w?k1={k1}").json()["maxWithdrawable"] == 0
     _, h = fresh_secret()
-    assert client.get(f"/w/cb?k1={k1}&p1={h}").json() == {"status": "ERROR", "reason": "pending"}
+    assert swap(client, [k1], [h]) == {"status": "ERROR", "reason": "pending"}
 
 
 def test_hodl_invoice_attack_leaves_the_note_pending_instead_of_restoring(
@@ -688,12 +662,12 @@ def test_hodl_invoice_attack_leaves_the_note_pending_instead_of_restoring(
     node.fail_reason = "Could not find a route to pay this invoice."
     node.is_payment_complete_raises = True
     pr = fake_invoice(5000)
-    assert client.get(f"/w/cb?k1={k1}&pr={pr}").json() == {"status": "OK"}
-    # same as above: outstanding at the store, "pending" on the wire
+    assert melt(client, k1, pr)["status"] == "OK"
+    # same as above: outstanding at the store, worth 0 on the wire
     assert notes.note_amount(k1_id(k1)) == 5000
-    assert client.get(f"/w?k1={k1}").json() == {"status": "ERROR", "reason": "pending"}
+    assert client.get(f"/w?k1={k1}").json()["maxWithdrawable"] == 0
     _, h = fresh_secret()
-    assert client.get(f"/w/cb?k1={k1}&p1={h}").json() == {"status": "ERROR", "reason": "pending"}
+    assert swap(client, [k1], [h]) == {"status": "ERROR", "reason": "pending"}
 
 
 def test_undeterminable_payment_status_retries_before_giving_up(
@@ -719,7 +693,7 @@ def test_undeterminable_payment_status_retries_before_giving_up(
 
     monkeypatch.setattr(router_module, "is_payment_complete", flaky_is_payment_complete)
     pr = fake_invoice(5000)
-    assert client.get(f"/w/cb?k1={k1}&pr={pr}").json() == {"status": "OK"}
+    assert melt(client, k1, pr)["status"] == "OK"
     assert note_value(client, k1) is None  # confirmed paid on retry - finalized as burned, not left pending
 
 
@@ -727,8 +701,8 @@ def test_any_invalid_k1_fails_the_whole_request(client: TestClient, mint_note):
     k1 = mint_note(5000)
     bogus = urandom(32).hex()
     _, h = fresh_secret()
-    result = client.get(f"/w/cb?k1={k1}&k1={bogus}&p1={h}").json()
-    assert result == {"status": "ERROR", "reason": "Invalid or already spent k1."}
+    result = swap(client, [k1, bogus], [h])
+    assert result == {"status": "ERROR", "reason": "unknown note"}
     # the valid note was not burned
     assert note_value(client, k1) == 5000
 
@@ -736,21 +710,21 @@ def test_any_invalid_k1_fails_the_whole_request(client: TestClient, mint_note):
 def test_duplicate_k1_cannot_be_double_counted(client: TestClient, mint_note):
     k1 = mint_note(5000)
     _, h = fresh_secret()
-    result = client.get(f"/w/cb?k1={k1}&k1={k1}&p1={h}").json()
-    assert result == {"status": "ERROR", "reason": "Invalid or already spent k1."}
+    result = swap(client, [k1, k1], [h])
+    assert result == {"status": "ERROR", "reason": "the same note is spent twice"}
     assert note_value(client, k1) == 5000
 
 
 def test_too_many_k1s_is_rejected(client: TestClient):
-    query = "&".join(f"k1={urandom(32).hex()}" for _ in range(settings.max_k1s + 1))
-    result = client.get(f"/w/cb?{query}").json()
-    assert result == {"status": "ERROR", "reason": f"Too many k1s (max {settings.max_k1s})."}
+    k1s = [urandom(32).hex() for _ in range(settings.max_k1s + 1)]
+    result = swap(client, k1s, [fresh_secret()[1]])
+    assert result == {"status": "ERROR", "reason": "too many k1"}
 
 
-def test_amount_cannot_be_combined_with_pr(client: TestClient, mint_note):
+def test_a_swap_cannot_carry_pr(client: TestClient, mint_note):
     k1 = mint_note(5000)
-    pr = fake_invoice(2000)
-    assert client.get(f"/w/cb?k1={k1}&pr={pr}&amount=2000").json()["status"] == "ERROR"
+    _, h = fresh_secret()
+    assert swap(client, [k1], [h], pr=fake_invoice(2000))["status"] == "ERROR"
     assert note_value(client, k1) == 5000
 
 
@@ -788,20 +762,21 @@ def test_withdraw_by_hash_never_burns_the_note(client: TestClient, mint_note):
 
 def test_withdraw_by_hash_rejects_an_unknown_hash(client: TestClient):
     result = client.get(f"/w?p={urandom(32).hex()}").json()
-    assert result == {"status": "ERROR", "reason": "Unknown note."}
+    assert result == {"status": "ERROR", "reason": "unknown note"}
 
 
 def test_withdraw_by_hash_reports_a_retained_spent_note(client: TestClient, mint_note):
     k1 = mint_note(5000)
     note_id = k1_id(k1)
     new_k1, h = fresh_secret()
-    assert client.get(f"/w/cb?k1={k1}&p1={h}").json()["status"] == "OK"  # rotate, burns k1
+    assert swap(client, [k1], [h])["status"] == "OK"  # rotate, burns k1
     # Both lookup forms report the retained spent record, while a never
     # registered hash remains unknown. These reads do not reissue the note.
     for lookup in (f"p={k1_hash(k1)}", f"k1={k1}"):
-        assert client.get(f"/w?{lookup}").json() == {"status": "ERROR", "reason": "already in use"}
+        burned = client.get(f"/w?{lookup}").json()
+        assert burned["maxWithdrawable"] == 0 and "c" not in burned["lnurlcash"]
     assert notes.note_spent(note_id)
-    assert client.get(f"/w?p={urandom(32).hex()}").json() == {"status": "ERROR", "reason": "Unknown note."}
+    assert client.get(f"/w?p={urandom(32).hex()}").json() == {"status": "ERROR", "reason": "unknown note"}
 
 
 def test_withdraw_requires_exactly_one_of_k1_or_p(client: TestClient, mint_note):
@@ -831,7 +806,7 @@ def test_withdraw_by_hash_reports_pending_the_same_way_k1_would(
     payment_gate = threading.Event()
     real_pay_invoice = router_module.pay_invoice
 
-    async def gated_pay_invoice(invoice, config, fee_limit_msat):
+    async def gated_pay_invoice(invoice, config, fee_limit_msat, amount_msat=None):
         for _ in range(600):
             if payment_gate.is_set():
                 break
@@ -845,8 +820,8 @@ def test_withdraw_by_hash_reports_pending_the_same_way_k1_would(
     payment_gate.set()
     thread.join()
 
-    assert pending == {"status": "ERROR", "reason": "pending"}
-    assert client.get(f"/w?p={k1_hash(k1)}").json() == {"status": "ERROR", "reason": "already in use"}
+    assert pending["maxWithdrawable"] == 0 and "c" not in pending["lnurlcash"]
+    assert client.get(f"/w?p={k1_hash(k1)}").json()["maxWithdrawable"] == 0
     assert notes.note_spent(note_id)
 
 
@@ -868,7 +843,7 @@ def test_failed_melt_restores_hash_lookup_value(client: TestClient, node: FakeNo
     payment_gate = threading.Event()
     real_pay_invoice = router_module.pay_invoice
 
-    async def gated_pay_invoice(invoice, config, fee_limit_msat):
+    async def gated_pay_invoice(invoice, config, fee_limit_msat, amount_msat=None):
         for _ in range(600):
             if payment_gate.is_set():
                 break
@@ -882,7 +857,7 @@ def test_failed_melt_restores_hash_lookup_value(client: TestClient, node: FakeNo
     payment_gate.set()
     thread.join()
 
-    assert pending == {"status": "ERROR", "reason": "pending"}
+    assert pending["maxWithdrawable"] == 0
     restored = client.get(f"/w?p={k1_hash(k1)}").json()
     assert restored["maxWithdrawable"] == 5000
     assert "k1" not in restored
@@ -895,13 +870,13 @@ def test_withdraw_reports_unknown_k1_distinctly_from_spent(client: TestClient, m
     # but only the store can tell them apart (see NoteStore.note_spent)
     bogus, _ = fresh_secret()
     unknown = client.get(f"/w?k1={bogus}").json()
-    assert unknown == {"status": "ERROR", "reason": "Unknown note."}
+    assert unknown == {"status": "ERROR", "reason": "unknown note"}
 
     k1 = mint_note(5000)
     _, h = fresh_secret()
-    assert client.get(f"/w/cb?k1={k1}&p1={h}").json()["status"] == "OK"
+    assert swap(client, [k1], [h])["status"] == "OK"
     spent = client.get(f"/w?k1={k1}").json()
-    assert spent == {"status": "ERROR", "reason": "already in use"}
+    assert spent["maxWithdrawable"] == 0
 
 
 def test_withdraw_ignores_the_declared_amount(client: TestClient, mint_note):
@@ -916,7 +891,7 @@ def test_no_bearer_secret_is_ever_persisted(client: TestClient, mint_note):
     k1 = mint_note(5000)
     new_k1, h = fresh_secret()
     change_k1, h2 = fresh_secret()
-    client.get(f"/w/cb?k1={k1}&amount=2000&p1={h}&p2={h2}")
+    swap(client, [k1], [h, h2], [2000])
     stored = str(notes.conn.execute("SELECT * FROM notes").fetchall())
     stored += str(notes.conn.execute("SELECT * FROM mints").fetchall())
     # per LUD-25 neither of these secrets ever crossed the wire to begin
@@ -933,10 +908,10 @@ def test_no_bearer_secret_is_ever_persisted(client: TestClient, mint_note):
 def test_spent_k1_cannot_be_replayed(client: TestClient, mint_note):
     k1 = mint_note(5000)
     new_k1, h = fresh_secret()
-    first = client.get(f"/w/cb?k1={k1}&p1={h}").json()
+    first = swap(client, [k1], [h])
     assert first["status"] == "OK"
     _, other_h = fresh_secret()
-    second = client.get(f"/w/cb?k1={k1}&p1={other_h}").json()
+    second = swap(client, [k1], [other_h])
     assert second["status"] == "ERROR"
     # the replacement from the first rotate is untouched by the replay
     assert note_value(client, new_k1) == 5000

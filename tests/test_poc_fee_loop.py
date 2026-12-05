@@ -67,28 +67,26 @@ def test_zero_health_check_interval_rejected_at_startup():
         Settings(funding_source_health_check_interval_seconds=0)
 
 
-def test_min_sendable_walk_terminates_under_worst_legal_config(monkeypatch):
+def test_min_sendable_gross_up_terminates_under_worst_legal_config(monkeypatch):
     """The most hostile config that still passes validation: ppm at the
     bound (100_000), a large base fee, and a min_mint far above
-    min_sendable - the walk climbs far, but must terminate quickly (well
-    under the defensive cap)."""
+    min_sendable - the gross-up finds the smallest amount whose credit
+    clears min_mint, exactly."""
     monkeypatch.setattr(settings, "fee_ppm", 100_000)
     monkeypatch.setattr(settings, "base_fee_msat", 1_000_000)
     monkeypatch.setattr(settings, "min_mint_msat", 1_000_000)
     monkeypatch.setattr(settings, "min_sendable_msat", 10_000)
     value = _min_sendable_msat()
-    # net of fee at the result clears min_mint, by construction
-    fee = settings.base_fee_msat + (value * settings.fee_ppm) // 1_000_000
-    fee = -(-fee // 1000) * 1000
-    assert value - fee >= settings.min_mint_msat
+    assert settings.mint_credit_msat(value) >= settings.min_mint_msat
+    assert settings.mint_credit_msat(value - 1) < settings.min_mint_msat
 
 
 def test_iteration_cap_turns_a_pathological_config_into_a_loud_error(monkeypatch):
     """Defense in depth: a settings object mutated after construction
     bypasses pydantic validation (tests do exactly this). If fee settings
-    ever again make the walk non-terminating, the cap must convert the
-    silent 100%-CPU hang into a raised error - proven here by the walk
-    RAISING (quickly) rather than a thread still spinning 2s later."""
+    ever again make the gross-up non-terminating, it must convert the
+    silent 100%-CPU hang into a raised error - proven here by it RAISING
+    (quickly) rather than a thread still spinning 30s later."""
     monkeypatch.setattr(settings, "fee_ppm", 1_000_000)  # bypasses validation, as pre-fix configs could
     monkeypatch.setattr(settings, "base_fee_msat", 0)
     monkeypatch.setattr(settings, "min_mint_msat", 10_000)

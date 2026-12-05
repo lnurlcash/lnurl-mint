@@ -23,11 +23,15 @@ from lnurl_mint.signing import verify_register_signature
 from tests.conftest import (
     FakeNode,
     address_proof,
+    fresh_secret,
     fresh_username,
     make_share,
     register_share,
     settle_polled,
     share_note,
+    swap,
+    transfer,
+    verify_path,
 )
 
 VECTORS = Path(__file__).parent / "vectors"
@@ -70,14 +74,20 @@ def _note_value(client: TestClient, note_id_hex: str) -> int | None:
 
 
 def _net(amount_msat: int) -> int:
-    return amount_msat - router_module._mint_fee_msat(amount_msat)
+    return settings.mint_credit_msat(amount_msat)
+
+
+def _invoice(client: TestClient, username: str, amount_msat: int = 21_000) -> dict:
+    """An invoice from `username`'s address, as its callback answers."""
+    callback = client.get(_address(username)).json()["callback"]
+    resp = client.get(f"{callback}?amount={amount_msat}").json()
+    assert resp.get("pr"), resp
+    return resp
 
 
 def _pay(client: TestClient, node: FakeNode, username: str, amount_msat: int = 21_000) -> str:
     """Request an invoice from `username`'s address; its payment hash."""
-    callback = client.get(_address(username)).json()["callback"]
-    resp = client.get(f"{callback}?amount={amount_msat}").json()
-    assert resp.get("pr"), resp
+    _invoice(client, username, amount_msat)
     return sha256(node.last_preimage).hexdigest()
 
 
@@ -155,21 +165,23 @@ def test_register_rejects_a_malformed_or_superseded_cx1(client: TestClient):
         assert _reason(resp) == "Invalid cx1.", cx1
 
 
-def test_registration_lowercases_a_mixed_case_username(client: TestClient):
+def test_a_mixed_case_username_is_refused_not_lowercased(client: TestClient):
+    """LUD-26: a username is a-z0-9-_. as sent - `Alice` is refused, never
+    registered as `alice`."""
     name = fresh_username("mixed")
     p, cx1 = make_share()
-    resp = _post(client, name.upper(), cx1=cx1, sig=address_proof(p, "register", name, cx1))
-    assert resp == {"status": "OK"}
-    assert notes.username_branch(name) is not None
+    for sig_name in (name, name.upper()):
+        resp = _post(client, name.upper(), cx1=cx1, sig=address_proof(p, "register", sig_name, cx1))
+        assert _reason(resp) == "Invalid or reserved username."
+    assert notes.username_branch(name) is None
 
 
 def test_a_registration_is_never_overwritten(client: TestClient):
     name = fresh_username("once")
     _, cx1 = register_share(client, name)
     p2, cx1_2 = make_share()
-    for queried in [name, name.upper()]:
-        resp = _post(client, queried, cx1=cx1_2, sig=address_proof(p2, "register", name, cx1_2))
-        assert _reason(resp) == "already registered"
+    resp = _post(client, name, cx1=cx1_2, sig=address_proof(p2, "register", name, cx1_2))
+    assert _reason(resp) == "already registered"
     share = bech32m.decode_cx1(cx1)
     assert share is not None
     assert notes.username_branch(name) == share.hex()
@@ -181,6 +193,43 @@ def test_a_share_registered_once_is_refused_under_another_name(client: TestClien
     assert _post(client, name, cx1=cx1, sig=address_proof(p, "register", name, cx1)) == {"status": "OK"}
     resp = _post(client, other, cx1=cx1, sig=address_proof(p, "register", other, cx1))
     assert _reason(resp) == "cx1 already used"
+
+
+def test_the_same_registration_again_is_a_retry(client: TestClient):
+    """LUD-26: a POST for the username this cx1 is registered under is
+    answered as the first was, its unsigned extra fields ignored."""
+    name = fresh_username("again")
+    p, cx1 = register_share(client, name)
+    _, npub = _npub()
+    sig = address_proof(p, "register", name, cx1)
+    assert _post(client, name, cx1=cx1, sig=sig) == {"status": "OK"}
+    assert _post(client, name, cx1=cx1, sig=sig, npub=npub) == {"status": "OK"}
+    # a used share is answered before a taken username
+    other = fresh_username("other")
+    assert _reason(_post(client, other, cx1=cx1, sig=address_proof(p, "register", other, cx1))) == "cx1 already used"
+
+
+def test_the_check_finds_a_shares_username_by_its_cx1(client: TestClient):
+    """LUD-26's check, GET mint@<domain>?cx1=: the username while registered,
+    "cx1 already used" once its x(P) was accepted but no longer is,
+    "unknown cx1" otherwise."""
+    name = fresh_username("check")
+    p, cx1 = register_share(client, name)
+    for address in ("mint", "_"):
+        assert client.get(_address(address), params={"cx1": cx1}).json() == {"status": "OK", "username": name}
+    assert client.get(_address("mint"), params={"cx1": make_share()[1]}).json() == {
+        "status": "ERROR",
+        "reason": "unknown cx1",
+    }
+    assert _delete(client, name, sig=address_proof(p, "unregister", name)) == {"status": "OK"}
+    assert client.get(_address("mint"), params={"cx1": cx1}).json() == {
+        "status": "ERROR",
+        "reason": "cx1 already used",
+    }
+    # a registered username's own address takes no cx1: its payRequest
+    other = fresh_username("plain")
+    _, other_cx1 = register_share(client, other)
+    assert client.get(_address(other), params={"cx1": other_cx1}).json()["tag"] == "payRequest"
 
 
 # ---- NIP-05 ----
@@ -247,17 +296,20 @@ def test_a_registered_address_is_an_ordinary_lightning_address(client: TestClien
     for queried in [name, name.upper(), f"{name}+coffee"]:
         resp = client.get(_address(queried)).json()
         assert resp["callback"] == f"http://testserver/p/{name}", queried
-        assert resp["withdrawLink"] == "http://testserver/w"
+        # the same lnurlcash object as the mint payRequest (LUD-26)
+        assert resp["lnurlcash"] == client.get(_address("mint")).json()["lnurlcash"]
+        assert resp["lnurlcash"]["withdrawLink"] == "http://testserver/w"
         assert resp.get("commentAllowed") is None
         assert "text/cpub" not in resp["metadata"] and cx1 not in resp["metadata"]
         metadata = json.loads(resp["metadata"])
         assert ["text/identifier", f"{name}@testserver"] in metadata
 
 
-def test_mint_is_always_the_mints_own_address(client: TestClient):
-    resp = client.get(_address("mint")).json()
-    assert resp["callback"] == "http://testserver/p/cb"
-    assert resp["commentAllowed"] == 64
+def test_mint_and_underscore_are_always_the_mints_own_address(client: TestClient):
+    for name in ("mint", "_"):
+        resp = client.get(_address(name)).json()
+        assert resp["callback"] == "http://testserver/p/cb"
+        assert resp["commentAllowed"] == 64
 
 
 def test_an_unregistered_username_is_unknown(client: TestClient):
@@ -327,6 +379,22 @@ def test_a_put_never_moves_to_a_share_accepted_before(client: TestClient):
     assert _reason(resp) == "cx1 already used"
 
 
+def test_a_repeated_put_is_a_retry(client: TestClient):
+    """LUD-26: a PUT is answered as the POST carrying its newsig would be
+    first, so the same update again - its username already on the new
+    share, whose key is no longer the one `sig` was made by - is OK."""
+    name = fresh_username("reput")
+    p0, _ = register_share(client, name)
+    p1, cx1_1 = make_share()
+    form = {
+        "cx1": cx1_1,
+        "sig": address_proof(p0, "update", name, cx1_1),
+        "newsig": address_proof(p1, "register", name, cx1_1),
+    }
+    assert _put(client, name, **form) == {"status": "OK"}
+    assert _put(client, name, **form) == {"status": "OK"}
+
+
 # ---- unregister ----
 
 
@@ -369,13 +437,13 @@ def test_an_address_payment_credits_the_shares_next_note_when_it_settles(client:
     assert _note_value(client, share_note(cx1, 2)) is None
 
 
-def test_auto_mint_skips_a_share_note_somebody_already_holds(client: TestClient, node: FakeNode):
+def test_auto_mint_skips_a_share_note_somebody_already_holds(client: TestClient, node: FakeNode, mint_note):
     name = fresh_username("skip")
     _, cx1 = register_share(client, name)
-    # a note minted the ordinary way onto the share's index 0
+    # a note swapped onto the share's index 0 (a mint comment naming it is
+    # refused, see test_a_mint_comment_naming_a_shares_next_keys_is_refused)
     taken = bech32m.encode_cp1(bytes.fromhex(share_note(cx1, 0)))
-    assert client.get(f"/p/cb?amount=21000&comment={taken}").json().get("pr")
-    node.settled.add(sha256(node.last_preimage).hexdigest())
+    assert swap(client, [mint_note(21_000)], [taken])["status"] == "OK"
     assert _note_value(client, share_note(cx1, 0)) == _net(21_000)
 
     payment_hash = _pay(client, node, name, 30_000)
@@ -398,13 +466,15 @@ def test_a_comment_is_ignored_for_a_registered_address(client: TestClient, node:
 
 def test_verify_settles_an_address_mint_too(client: TestClient, node: FakeNode, monkeypatch):
     """LUD-21: an address mint's preimage redeems nothing, so verify is
-    offered, and asking it settles the mint as the poll does."""
+    offered, and asking it settles the mint as the poll does. Its invoice
+    quotes the credit, as a mint's does."""
     monkeypatch.setattr(settings, "verify_enabled", True)
     name = fresh_username("verify")
     _, cx1 = register_share(client, name)
-    payment_hash = _pay(client, node, name)
-    node.settled.add(payment_hash)
-    assert client.get(f"/verify/{payment_hash}").json()["settled"] is True
+    invoice = _invoice(client, name)
+    assert invoice["lnurlcash"] == {"credit": _net(21_000)}
+    node.settled.add(sha256(node.last_preimage).hexdigest())
+    assert client.get(verify_path(invoice["verify"])).json()["settled"] is True
     assert _note_value(client, share_note(cx1, 0)) == _net(21_000)
 
 
@@ -412,7 +482,7 @@ def test_verify_settles_an_address_mint_too(client: TestClient, node: FakeNode, 
 
 
 def test_an_internal_transfer_credits_the_payees_next_note(client: TestClient, mint_note):
-    """LUD-26: a payer holding a note on this mint sends the note itself to
+    """LUD-26: a payer holding a note on this mint POSTs the note itself to
     the address's callback. Its full value lands, free of fees, on the
     share's next unused note, which the payer never learns."""
     name = fresh_username("ivan")
@@ -421,22 +491,43 @@ def test_an_internal_transfer_credits_the_payees_next_note(client: TestClient, m
     value = client.get(f"/w?k1={k1}").json()["maxWithdrawable"]
 
     # the whole note, never part of it
-    part = client.get(f"/p/{name}?amount={value - 1000}&k1={k1}").json()
-    assert "full value" in _reason(part)
-    uri = f"/p/{name}+tip?amount={value}&k1={k1}"
-    assert client.get(uri).json() == {"status": "OK"}
+    assert "full value" in _reason(transfer(client, name, value - 1000, k1))
+    assert transfer(client, f"{name}+tip", value, k1) == {"status": "OK"}
     assert _note_value(client, share_note(cx1, 0)) == value
-    assert _reason(client.get(f"/w?k1={k1}").json()) == "already in use"
+    assert client.get(f"/w?k1={k1}").json()["maxWithdrawable"] == 0
     # a retry is answered as the first and credits nothing more
-    assert client.get(uri).json() == {"status": "OK"}
-    assert _note_value(client, share_note(cx1, 1)) is None
+    assert transfer(client, name, value, k1) == {"status": "OK"}
+    assert _reason(client.get(f"/w?p={bech32m.encode_cp1(bytes.fromhex(share_note(cx1, 1)))}").json()) == (
+        "unknown note"
+    )
+    # another username is no retry
+    other = fresh_username("other")
+    register_share(client, other)
+    assert _reason(transfer(client, other, value, k1)) == "already in use"
+
+
+def test_a_k1_is_refused_at_any_pay_callback_but_an_internal_transfer(client: TestClient, mint_note):
+    """LUD-26: a spend at a pay callback is only ever an internal transfer's
+    POST to a registered Lightning Address - never in a URL, never at the
+    mint payRequest, never with a p or pr."""
+    name = fresh_username("getk1")
+    register_share(client, name)
+    k1 = mint_note(20_000)
+    value = client.get(f"/w?k1={k1}").json()["maxWithdrawable"]
+    for uri in (f"/p/{name}?amount={value}&k1={k1}", f"/p/cb?amount={value}&k1={k1}"):
+        assert "internal transfer" in _reason(client.get(uri).json())
+    assert "mint payRequest" in _reason(client.post("/p/cb", data={"amount": value, "k1": k1}).json())
+    for extra in ({"p": fresh_secret()[1]}, {"pr": "lnbc1"}):
+        resp = client.post(f"/p/{name}", data={"amount": value, "k1": k1, **extra}).json()
+        assert _reason(resp) == "An internal transfer carries no p and no pr."
+    assert client.get(f"/w?k1={k1}").json()["maxWithdrawable"] == value
 
 
 def test_an_internal_transfer_needs_a_registered_address(client: TestClient, mint_note):
     k1 = mint_note(20_000)
     value = client.get(f"/w?k1={k1}").json()["maxWithdrawable"]
     for name in [fresh_username("nobody"), "mint"]:
-        assert _reason(client.get(f"/p/{name}?amount={value}&k1={k1}").json()) == "unknown user"
+        assert _reason(transfer(client, name, value, k1)) == "unknown user"
     assert client.get(f"/w?k1={k1}").json()["maxWithdrawable"] == value
 
 
@@ -445,8 +536,25 @@ def test_an_internal_transfer_stays_within_the_addresses_range(client: TestClien
     register_share(client, name)
     k1 = mint_note(20_000)
     for amount in [router_module._min_sendable_msat() - 1, settings.max_sendable_msat + 1]:
-        resp = client.get(f"/p/{name}?amount={amount}&k1={k1}").json()
-        assert _reason(resp) == "Amount outside what this address accepts."
+        assert _reason(transfer(client, name, amount, k1)) == "Amount outside what this address accepts."
+
+
+def test_a_mint_comment_naming_a_shares_next_keys_is_refused(client: TestClient, node: FakeNode):
+    """LUD-26: a cx1 is public, so anyone can name a share's next keys in
+    mint invoices nobody pays, burning them one by one to hide the share's
+    later notes from recovery. The 20 keys after its highest used index are
+    refused in a mint comment; the 21st is not."""
+    name = fresh_username("guarded")
+    _, cx1 = register_share(client, name)
+    for index in (0, 19):
+        comment = bech32m.encode_cp1(bytes.fromhex(share_note(cx1, index)))
+        assert "Lightning Address" in _reason(client.get(f"/p/cb?amount=21000&comment={comment}").json())
+    beyond = bech32m.encode_cp1(bytes.fromhex(share_note(cx1, 20)))
+    assert client.get(f"/p/cb?amount=21000&comment={beyond}").json().get("pr")
+    # once the share's index 0 is credited, the window moves on
+    settle_polled(node, _pay(client, node, name))
+    comment = bech32m.encode_cp1(bytes.fromhex(share_note(cx1, 0)))
+    assert _reason(client.get(f"/p/cb?amount=21000&comment={comment}").json()) == "already in use"
 
 
 # ---- registered before LUD-26 ----
@@ -478,7 +586,7 @@ def test_a_pre_lud26_address_keeps_working_until_it_is_moved(client: TestClient,
     assert resp == {"status": "OK"}
     k1 = mint_note(20_000)
     value = client.get(f"/w?k1={k1}").json()["maxWithdrawable"]
-    assert client.get(f"/p/{name}?amount={value}&k1={k1}").json() == {"status": "OK"}
+    assert transfer(client, name, value, k1) == {"status": "OK"}
     assert _note_value(client, share_note(cx1_1, 0)) == value
 
 
@@ -507,8 +615,8 @@ def test_shares_on_file_are_accepted_keys_once_the_store_opens(tmp_path):
 
 def test_registration_proofs_match_the_lud26_vectors():
     """lnurl/luds 26-vectors.json: register account 0 share 0, update to
-    share 1, unregister with share 1 - each verified against its share's
-    x(P), and against no other."""
+    share 1, unregister with share 1 - BIP-340 tagged hashes (luds 139c239),
+    each verified against its share's x(P), and against no other."""
     registration = json.loads((VECTORS / "26-vectors.json").read_text())["registration"]
     domain, username = registration["domain"], registration["username"]
     old, new = (bech32m.decode_cx1(registration[key]) for key in ("cx1", "new_cx1"))
@@ -519,7 +627,24 @@ def test_registration_proofs_match_the_lud26_vectors():
         (registration["update"]["newsig"], "register", registration["new_cx1"], new[33:]),
         (registration["unregister"], "unregister", None, new[33:]),
     ]:
-        assert sha256(proof["message"].encode()).hexdigest() == proof["digest"]
+        assert derivation.tagged_hash(proof["tag"].encode(), proof["message"].encode()).hex() == proof["digest"]
         assert verify_register_signature(signer, proof["sig"], action, domain, username, cx1), action
         other = new[33:] if signer == old[33:] else old[33:]
         assert not verify_register_signature(other, proof["sig"], action, domain, username, cx1), action
+
+
+def test_the_lud26_vectors_refused_registers_are_refused(client: TestClient):
+    """26-vectors.json's two refused registers: a username with a `+label`
+    (whose proof verifies, but a username is a-z0-9-_. only), and a sig over
+    another domain's register message."""
+    registration = json.loads((VECTORS / "26-vectors.json").read_text())["registration"]
+    for key in ("refused_username", "refused_sig"):
+        case = registration[key]
+        share = bech32m.decode_cx1(case["cx1"])
+        assert share is not None
+        assert not (
+            router_module._registrable_username(case["username"])
+            and verify_register_signature(
+                share[33:], case["sig"], "register", case["domain"], case["username"], case["cx1"]
+            )
+        ), key

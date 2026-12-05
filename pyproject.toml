@@ -19,6 +19,9 @@ dependencies = [
   "bitstring<5",
   "certifi>=2026.10.23",
   "httpx",
+  # LUD-25's canonical domain is the IDNA 2008 A-label (see
+  # config.canonical_domain): the stdlib codec is IDNA 2003
+  "idna>=3.0",
   "pydantic-settings>=2.0,<3.0",
   "qrcode>=8.2",
   "bech32>=1.2.0",

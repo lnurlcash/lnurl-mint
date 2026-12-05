@@ -274,4 +274,5 @@ def test_every_share_note_in_the_lud26_vectors():
                 for note in share["notes"]:
                     assert derive_note_pubkey(cx1, note["i"]).hex() == note["Q"]
                     checked += 1
-    assert checked >= 8
+    # luds b071263's vectors carry seven share notes
+    assert checked >= 7

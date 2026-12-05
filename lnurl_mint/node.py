@@ -159,14 +159,20 @@ class PaymentResult(NamedTuple):
     fee_msat: int | None  # None if the backend's response didn't include one
 
 
-async def pay_invoice(invoice: str, config: LightningBackendConfig, fee_limit_msat: int) -> PaymentResult:
+async def pay_invoice(
+    invoice: str, config: LightningBackendConfig, fee_limit_msat: int, amount_msat: int | None = None
+) -> PaymentResult:
     """`fee_limit_msat` is an absolute cap on the routing fee this payment
     may spend - the caller's responsibility to size (see router.py's
     _melt_fee_limit_msat), not guessed at here; neither backend's own
     built-in default has any notion of what this mint charges to mint a
-    note this size in the first place."""
+    note this size in the first place.
+
+    `amount_msat` is what to pay an amountless invoice (LUD-25 pays a melt
+    into one the note's value); None for an invoice that carries its own
+    amount, which is always paid as it says."""
     return await _dispatch(
-        "pay_invoice", config, _pay_invoice_lnd, _pay_invoice_cln, invoice, trailing=(fee_limit_msat,)
+        "pay_invoice", config, _pay_invoice_lnd, _pay_invoice_cln, invoice, trailing=(fee_limit_msat, amount_msat)
     )
 
 
@@ -271,8 +277,17 @@ async def _create_invoice_lnd(
 
 
 async def _pay_invoice_lnd(
-    invoice: str, url: str, macaroon: str, config: LightningBackendConfig, fee_limit_msat: int
+    invoice: str,
+    url: str,
+    macaroon: str,
+    config: LightningBackendConfig,
+    fee_limit_msat: int,
+    amount_msat: int | None = None,
 ) -> PaymentResult:
+    body = {"payment_request": invoice, "timeout_seconds": 60, "fee_limit_msat": str(fee_limit_msat)}
+    if amount_msat is not None:
+        # an amountless invoice: SendPaymentV2 takes the amount alongside
+        body["amt_msat"] = str(amount_msat)
     # the non-streaming SendPaymentSync RPC is deprecated in favour of the
     # router's SendPaymentV2, which streams a Payment update per attempt
     # over chunked HTTP until a terminal SUCCEEDED/FAILED status
@@ -281,11 +296,7 @@ async def _pay_invoice_lnd(
             "POST",
             f"{url}/v2/router/send",
             headers={"Grpc-Metadata-macaroon": macaroon},
-            json={
-                "payment_request": invoice,
-                "timeout_seconds": 60,
-                "fee_limit_msat": str(fee_limit_msat),
-            },
+            json=body,
         ) as res:
             await _raise_for_status(res)
             payment = None
@@ -437,7 +448,12 @@ async def _create_invoice_cln(
 
 
 async def _pay_invoice_cln(
-    invoice: str, url: str, rune: str, config: LightningBackendConfig, fee_limit_msat: int
+    invoice: str,
+    url: str,
+    rune: str,
+    config: LightningBackendConfig,
+    fee_limit_msat: int,
+    amount_msat: int | None = None,
 ) -> PaymentResult:
     # xpay (CLN's newer payment engine, superseding the legacy `pay`)
     # resolves once it stops retrying - but "stops retrying" only means it
@@ -459,9 +475,11 @@ async def _pay_invoice_cln(
     # router._melt_fee_limit_msat), not each backend's own unrelated
     # built-in guess.
     async with httpx.AsyncClient(verify=config.verify, timeout=90.0) as client:
-        res = await client.post(
-            f"{url}/v1/xpay", headers={"Rune": rune}, json={"invstring": invoice, "maxfee": fee_limit_msat}
-        )
+        body: dict[str, Any] = {"invstring": invoice, "maxfee": fee_limit_msat}
+        if amount_msat is not None:
+            # an amountless invoice: xpay takes the amount alongside
+            body["amount_msat"] = amount_msat
+        res = await client.post(f"{url}/v1/xpay", headers={"Rune": rune}, json=body)
         try:
             await _raise_for_status(res)
         except httpx.HTTPStatusError as exc:
@@ -701,9 +719,9 @@ async def cached_fetch_node_info(config: LightningBackendConfig) -> NodeInfo:
     for data that's effectively static minute to minute. Only these two
     display surfaces go through the cache: the startup connectivity check
     and the background health monitor (server.py) need a live, uncached
-    probe to actually detect an outage or recovery, and LUD-25's
-    mint_pubkey/sign_note (signing.py) call fetch_node_info directly too -
-    none of those would be served correctly by up-to-an-hour-stale data.
+    probe to actually detect an outage or recovery, which up-to-an-hour-
+    stale data would not serve. LUD-25's mint_pubkey (signing.py) reads it
+    too: a node's identity key never changes.
 
     Never caches a failure: if the underlying fetch raises, this raises too
     and nothing is cached for next time - a momentary funding-source hiccup

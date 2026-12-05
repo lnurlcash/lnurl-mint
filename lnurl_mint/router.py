@@ -7,20 +7,25 @@ import time
 from hashlib import sha256
 from http import HTTPStatus
 from typing import Awaitable, Callable
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl
 
 import bolt11
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 
 from . import bech32m, derivation, spend
 from . import nostr as nostr_module
-from .config import settings
-from .db import OutputCollisionError, PendingNoteError, notes
+from .config import canonical_domain, settings
+from .db import MINT_INVOICE_EXPIRY_SECONDS, NoteState, OutputCollisionError, PendingNoteError, notes
 from .error_handler import LnurlErrorResponseHandler
 from .errors import log_internal_error
 from .mint_log import log_melt, log_mint
 from .models import (
+    CheckCx1Response,
     InternalTransferResponse,
+    LnurlcashCredit,
+    LnurlcashFees,
+    LnurlcashNote,
+    LnurlcashPay,
     LnurlErrorResponse,
     LnurlMintAddressResponse,
     LnurlPayActionResponse,
@@ -126,7 +131,12 @@ async def _confirm_payment(
 
 
 async def _melt_pay(
-    note_ids: list[str], pr: str, decoded: bolt11.types.Bolt11, funding_source: LightningBackendConfig
+    note_ids: list[str],
+    pr: str,
+    decoded: bolt11.types.Bolt11,
+    funding_source: LightningBackendConfig,
+    paid_msat: int,
+    value_msat: int,
 ) -> None:
     """Pays `pr` from `note_ids`, which the caller (get_withdraw_callback)
     has already validated and reserved via NoteStore.mark_pending - *after*
@@ -159,15 +169,12 @@ async def _melt_pay(
     PaymentFailed's own docstring). It's therefore handled the same as any
     other raise below: still confirmed independently before anything is
     restored, never treated as reason enough on its own."""
-    # decoded.amount_msat is already validated equal to total_msat by the
-    # caller (get_withdraw_callback) before this background task is even
-    # scheduled - an amountless invoice would already have failed there
-    amount_msat = decoded.amount_msat
-    assert amount_msat is not None
+    # an amountless invoice is told what to pay; one with an amount pays it
+    amount_for_invoice = paid_msat if decoded.amount_msat is None else None
 
     try:
         try:
-            result = await pay_invoice(pr, funding_source, _melt_fee_limit_msat(amount_msat))
+            result = await pay_invoice(pr, funding_source, _melt_fee_limit_msat(value_msat), amount_for_invoice)
         except Exception as exc:
             if not decoded.has_payment_hash:
                 log_internal_error(
@@ -189,13 +196,13 @@ async def _melt_pay(
             # routing fee unknown here - confirmed via is_payment_complete
             # (a status check), not pay_invoice's own response, which is the
             # only place either backend reports the fee actually paid
-            log_melt(note_ids, amount_msat, None)
+            log_melt(note_ids, paid_msat, None)
             return
 
         notes.finalize_melt(note_ids)
         if decoded.has_payment_hash:
             notes.mark_melt_settled(decoded.payment_hash)
-        log_melt(note_ids, amount_msat, result.fee_msat)
+        log_melt(note_ids, paid_msat, result.fee_msat)
     finally:
         # the attempt is over, whatever its outcome - drop the in-flight
         # registration (see _in_flight_melts) so a note this left pending
@@ -418,7 +425,7 @@ async def _note_amount_by_id(note_id: str) -> int | None:
 
 
 class _Rejected(Exception):
-    """A k1 that names no note, or doesn't open the one it names. `reason`
+    """A k1 that is no spend, or doesn't open the note it names. `reason`
     is safe to hand back (see spend.verify)."""
 
     def __init__(self, reason: str) -> None:
@@ -426,102 +433,106 @@ class _Rejected(Exception):
         self.reason = reason
 
 
-_INVALID_K1 = "Invalid or already spent k1."
+# LUD-25's fixed reasons (its "Reasons" rule): sent in exactly these cases
+# and no other, since a WALLET acts on them
+UNKNOWN_NOTE = "unknown note"
+ALREADY_IN_USE = "already in use"
+PENDING = "pending"
+INSUFFICIENT_VALUE = "insufficient value"
+TOO_MANY_K1 = "too many k1"
+TOO_MANY_P = "too many p"
+
+# LUD-25's floor: no mint credits, and no swap's last `p` is worth, less
+MIN_NOTE_MSAT = 1000
 
 
-async def _verified_note(k1: str) -> tuple[str, int, bool, bool]:
-    """(note id, value, spent, pending) of the note `k1` spends, once the
-    spend is verified to open it (spend.verify) - spent notes included, so a
-    retried burn can still be recognised. Raises _Rejected otherwise: with
-    the generic invalid-k1 reason when `k1` is no spend or names no note on
-    file (never existed and already spent stay indistinguishable here), or
-    a script path's own specific reason."""
+async def _note_state(note_id: str) -> NoteState:
+    """Where `note_id` stands (LUD-25's note states) - after materializing a
+    note whose mint invoice settled but that nothing has asked about yet
+    (see _note_amount_by_id), so a paid invoice is never mistaken for an
+    open or expired one."""
+    await _note_amount_by_id(note_id)
+    return notes.note_state(note_id)
+
+
+async def _verified_note(k1: str) -> tuple[str, NoteState]:
+    """(note id, state) of the note `k1` spends, once the spend is verified
+    to open it (spend.verify) - every state included, since LUD-25 answers
+    each by its own (see _outstanding), and a retried burn must still be
+    recognised. Raises _Rejected when `k1` is no spend, or does not open the
+    note it names (a script path's own specific reason included)."""
     parsed = spend.parse(k1)
     if parsed is None:
-        raise _Rejected(_INVALID_K1)
-    await _note_amount_by_id(parsed.note_id)
-    record = notes.note_record(parsed.note_id)
-    if record is None:
-        raise _Rejected(_INVALID_K1)
-    amount_msat, locked_at, spent, pending = record
-    reason = spend.verify(parsed, locked_at, settings.spend_domains())
+        raise _Rejected(spend.INVALID_SPEND)
+    state = await _note_state(parsed.note_id)
+    reason = spend.verify(parsed, state.locked_at, settings.spend_domains())
     if reason is not None:
         raise _Rejected(reason)
-    return parsed.note_id, amount_msat, spent, pending
+    return parsed.note_id, state
 
 
-async def _note_by_ref(value: str) -> str | None:
-    """The note id `value` names where a `cp1` goes (?p=, and every other
-    cp1-shaped input): a `cp1`, or a bearer note's hex `h` (its short form).
-    None if `value` is neither."""
-    note_id = spend.decode_note(value)
-    if note_id is None:
-        return None
-    await _note_amount_by_id(note_id)
-    return note_id
+def _outstanding(state: NoteState) -> int:
+    """A spend's note, as long as it holds value - its value; LUD-25 answers
+    the others by their state."""
+    if state.kind == "outstanding":
+        return state.amount_msat
+    if state.kind == "pending":
+        raise HTTPException(HTTPStatus.BAD_REQUEST, PENDING)
+    if state.kind == "burned":
+        raise HTTPException(HTTPStatus.BAD_REQUEST, ALREADY_IN_USE)
+    raise HTTPException(HTTPStatus.BAD_REQUEST, UNKNOWN_NOTE)
 
 
-def _mint_fee_msat(amount_msat: int) -> int:
-    """The fee withheld from a mint of `amount_msat` (LUD-25's optional mint
-    fee): a flat base_fee_msat plus fee_ppm parts-per-million of the
-    amount paid, rounded *up* to the nearest whole sat - Lightning fees are
-    conventionally sat-denominated, and rounding up (rather than leaving a
-    fractional-sat msat remainder) means the mint is never short a sat,
-    matching or slightly exceeding the estimate a wallet derives from the
-    advertised `Mint fees: ` metadata entry (see get_lnaddress)."""
-    fee_msat = settings.base_fee_msat + (amount_msat * settings.fee_ppm) // 1_000_000
-    return -(-fee_msat // 1000) * 1000
+def _fresh(state: NoteState) -> None:
+    """A swap's `p` or a mint `comment`: its Q must be unknown (LUD-25)."""
+    if state.kind == "pending":
+        raise HTTPException(HTTPStatus.BAD_REQUEST, PENDING)
+    if state.kind != "unknown":
+        raise HTTPException(HTTPStatus.BAD_REQUEST, ALREADY_IN_USE)
+
+
+def melt_bounds(value_msat: int) -> tuple[int, int]:
+    """(minWithdrawable, maxWithdrawable) of a note worth `value_msat`: the
+    value rounded down to whole satoshis, and the value (luds b071263), so a
+    WALLET that invoices only in whole sats can still melt a note with a
+    msat remainder - this mint keeps what the `pr` leaves."""
+    return value_msat - value_msat % 1000, value_msat
+
+
+def _melt_amount_reason(value_msat: int) -> str:
+    low, high = melt_bounds(value_msat)
+    if low == high:
+        return f"Invoice must be for {high} msat, or amountless."
+    return f"Invoice must be for {low} to {high} msat, or amountless."
 
 
 def _min_sendable_msat() -> int:
-    """The fee-inclusive floor to actually advertise as `minSendable` - a
-    wallet paying settings.min_sendable_msat gross gets net_amount_msat =
-    amount - _mint_fee_msat(amount) credited (see get_pay_callback), which
-    /p/cb then also holds to settings.min_mint_msat. Advertising the raw
-    settings.min_sendable_msat when it doesn't clear that net floor means
-    paying the advertised minimum always bounces, so this walks amount up
-    from the higher of the two configured floors until its net clears
-    min_mint_msat too. Bounded defensively: fee_ppm is validated
-    to stay well below 100% (see config.py), which guarantees the walk
-    terminates quickly - the cap turns any future regression of that
-    guarantee into a loud error at request time rather than a worker
-    spinning at 100% CPU for the process's lifetime."""
-    amount_msat = max(settings.min_sendable_msat, settings.min_mint_msat)
-    for _ in range(100_000):
-        if amount_msat - _mint_fee_msat(amount_msat) >= settings.min_mint_msat:
-            return amount_msat
-        amount_msat += 1000
-    raise RuntimeError("minSendable walk did not terminate - check the fee settings (fee_ppm too high?)")
+    """The smallest `amount` worth advertising as `minSendable`: one whose
+    credit clears both settings.min_mint_msat and LUD-25's 1000 msat floor
+    (see Settings.gross_up_msat), never below settings.min_sendable_msat.
+    Advertising less would make paying the advertised minimum bounce."""
+    floor = max(settings.min_mint_msat, MIN_NOTE_MSAT)
+    return max(settings.min_sendable_msat, settings.gross_up_msat(floor))
 
 
 def max_mintable_msat() -> int:
-    """The largest a freshly minted note's own value can actually reach -
-    paying the advertised maxSendable (max_sendable_msat) nets
-    max_sendable_msat minus whatever _mint_fee_msat withholds at that
-    amount (see get_pay_callback), so whenever a mint fee is configured the
-    true ceiling on a note's value sits below the raw setting, same
-    fee-aware treatment _min_sendable_msat gives the floor, just for the
-    other end. No walk needed here (unlike _min_sendable_msat): the fee
-    is computed directly from max_sendable_msat itself, not searched for.
-    Public (unlike this module's other fee helpers) because the
-    mint-address discovery response and the frontend's own mint-limits
-    display both need this exact number, not just router.py."""
-    return settings.max_sendable_msat - _mint_fee_msat(settings.max_sendable_msat)
+    """The largest a freshly minted note's own value can reach: the credit
+    of the advertised maxSendable (see Settings.mint_credit_msat). Public
+    because the mint-address discovery response and the frontend's own
+    mint-limits display both need this exact number, not just router.py."""
+    return settings.mint_credit_msat(settings.max_sendable_msat)
 
 
 def _melt_fee_limit_msat(amount_msat: int) -> int:
-    """The routing-fee budget for melting a note worth `amount_msat` - per
-    LUD-25, the mint fee withheld at mint time "is meant to cover whatever
-    routing cost SERVICE incurs paying out this note when it is eventually
-    melted", so an operator charging more gets a correspondingly higher
-    tolerance for this specific melt to actually find a route, rather than
-    a value unrelated to what this mint actually charges (previously: a
-    flat 0.5%-or-5000msat guess for lnd, cln's xpay left to its own
-    built-in max(5000msat, 1%) default). Never less than that same
-    0.5%/5000msat floor, though - a fee-free or low-flat-fee mint's melts
-    must not start failing to route just because their configured fee
-    alone would be too tight a cap for a large note."""
-    return max(round(amount_msat * 0.005), 5000, _mint_fee_msat(amount_msat))
+    """The routing-fee budget for melting a note worth `amount_msat`. LUD-25
+    has this mint pay a melt's routing from the fees minting collected, and
+    spend up to floor(value * ppm / 1e6) before failing it; this is more
+    generous still - 0.5%, at least 5000 msat, or what a mint of that value
+    withholds, whichever is most - since a melt that fails for want of
+    budget only restores the note, and a fee-free or low-fee mint's melts
+    must not start failing to route just because their configured fee alone
+    would be too tight a cap for a large note."""
+    return max(round(amount_msat * 0.005), 5000, amount_msat - settings.mint_credit_msat(amount_msat))
 
 
 def _zaps_offered() -> bool:
@@ -631,11 +642,11 @@ def _registered_username_branch(username: str) -> str | None:
 
 
 def _registrable_username(username: str) -> bool:
-    """Whether `username` (already lowercased by the caller - see
-    upsert_registered_username) is syntactically valid AND not one of
-    this mint's own reserved identities (settings.username, the
-    bare-domain `_` - see _known_username) - a registered username never
-    shadows this mint's own fixed identity."""
+    """Whether `username`, as sent, is a LUD-16 username (`a-z0-9-_.` only,
+    so `Alice` is refused rather than lowercased) AND not one of this
+    mint's own reserved identities (settings.username, `_` and `mint` - see
+    _known_username) - a registered username never shadows this mint's own
+    fixed identity."""
     return bool(_USERNAME_PATTERN.match(username)) and not _known_username(username)
 
 
@@ -648,11 +659,12 @@ def _address_name(username: str) -> str:
 
 
 def _domain(req: Request) -> str:
-    """This mint's domain as the request reached it: the lowercase hostname,
-    without scheme or port - what certificates and registration proofs
-    name, the same string its canonical spend transaction commits to."""
+    """This mint's domain as the request reached it, in LUD-25's canonical
+    form (see config.canonical_domain): what certificates and registration
+    proofs name, the same string its canonical spend transaction commits
+    to."""
     _, host = settings.public_base_url_and_host(str(req.base_url))
-    return (urlsplit(f"//{host}").hostname or host).lower()
+    return canonical_domain(host) or host
 
 
 def _share_on_file(cx1_hex: str) -> tuple[bool, bytes] | None:
@@ -733,15 +745,16 @@ async def register_username(req: Request, username: str) -> RegisterUsernameResp
     get_pay_callback_for_username, NoteStore.settle_mint) - no per-payment
     WALLET involvement needed.
 
-    `sig` is the share's own key over
-    "LNURLcash:register:<domain>:<username>:<cx1>" (see _proves). A
-    registration is never overwritten ("already registered" - a username
-    moves with update_registered_username instead), and a share this mint
-    ever accepted is never registered again ("cx1 already used"), so a
-    captured proof never applies twice.
+    `sig` is the share's own key over tagged_hash("LNURLcash/register",
+    "<domain>:<username>:<cx1>") (see _proves). A valid POST is answered by
+    the first of: the same registration again is a retry, answered as the
+    first was (its `pr` while held); a share this mint ever accepted is "cx1
+    already used"; a registered or held username is "already registered",
+    so a POST never overwrites one - a username moves with
+    update_registered_username instead.
 
-    `username` is lowercased before validation and storage - a registered
-    username is always case-insensitive (see _known_username).
+    `username` is a LUD-16 username as sent, `a-z0-9-_.` only: `Alice` is
+    refused, never lowercased into `alice`.
 
     `npub`, if given, is this same `username` doubling as a NIP-05 name
     (see get_nip05) - rejected outright while settings.nip05_enabled is
@@ -751,7 +764,6 @@ async def register_username(req: Request, username: str) -> RegisterUsernameResp
         raise HTTPException(HTTPStatus.NOT_FOUND, "Not found")
     params = await _form(req)
     cx1, sig, npub = _required(params, "cx1"), _required(params, "sig"), params.get("npub")
-    username = username.lower()
     if not _registrable_username(username):
         raise HTTPException(HTTPStatus.BAD_REQUEST, "Invalid or reserved username.")
     share = bech32m.decode_cx1(cx1)
@@ -767,6 +779,13 @@ async def register_username(req: Request, username: str) -> RegisterUsernameResp
         nostr_pubkey_hex = decoded_npub.hex()
     if not _proves("register", _domain(req), username, cx1, share[33:], sig):
         raise HTTPException(HTTPStatus.BAD_REQUEST, "Invalid ownership signature.")
+    # LUD-26 answers a valid POST by the first of: a retry, a used share, a
+    # taken username
+    registration = notes.registration_of(share.hex())
+    if registration is not None and registration[0] == username:
+        return RegisterUsernameResponse(pr=registration[1])
+    if notes.key_accepted(share[33:].hex()):
+        raise HTTPException(HTTPStatus.BAD_REQUEST, "cx1 already used")
     fee_msat = settings.address_fee()
     if not fee_msat:
         try:
@@ -862,12 +881,17 @@ async def _address_fee_settled(payment_hash: str) -> bool:
 async def update_registered_username(req: Request, username: str) -> RegisterUsernameResponse:
     """LUD-26 update: moves a registered `username` to a new share without
     ever freeing it. Form body `cx1` (the new share), `sig` by the key on
-    file over "LNURLcash:update:<domain>:<username>:<cx1>", binding the
-    new cx1 so the proof cannot redirect the username anywhere else, and
-    `newsig` by the new share over the register message a POST would carry.
-    Auto-mint starts over at the new share's index 0; notes already credited
-    to the old share stay there. A username registered before LUD-26 moves
-    the same way, `sig` by its old branch key."""
+    file over tagged_hash("LNURLcash/update", "<domain>:<username>:<cx1>"),
+    binding the new cx1 so the proof cannot redirect the username anywhere
+    else, and `newsig` by the new share over the register digest a POST
+    would carry. A free or only held username is "unknown user"; any other
+    PUT is answered as the POST carrying its `newsig` would be first, so a
+    repeated PUT is a retry (the username is already on the new share,
+    whose key is no longer the one `sig` was made by) and a used share is
+    "cx1 already used". Auto-mint starts over at the new share's index 0;
+    notes already credited to the old share stay there. A username
+    registered before LUD-26 moves the same way, `sig` by its old branch
+    key."""
     if not settings.username_registration_enabled:
         raise HTTPException(HTTPStatus.NOT_FOUND, "Not found")
     params = await _form(req)
@@ -879,13 +903,15 @@ async def update_registered_username(req: Request, username: str) -> RegisterUse
     share = bech32m.decode_cx1(cx1)
     if share is None:
         raise HTTPException(HTTPStatus.BAD_REQUEST, "Invalid cx1.")
-    on_file_xp = _share_xp(on_file)
     domain = _domain(req)
-    if (
-        on_file_xp is None
-        or not _proves("update", domain, username, cx1, on_file_xp, sig)
-        or not _proves("register", domain, username, cx1, share[33:], newsig)
-    ):
+    if not _proves("register", domain, username, cx1, share[33:], newsig):
+        raise HTTPException(HTTPStatus.BAD_REQUEST, "Invalid ownership signature.")
+    if notes.registration_of(share.hex()) == (username, None):
+        return RegisterUsernameResponse()
+    if notes.key_accepted(share[33:].hex()):
+        raise HTTPException(HTTPStatus.BAD_REQUEST, "cx1 already used")
+    on_file_xp = _share_xp(on_file)
+    if on_file_xp is None or not _proves("update", domain, username, cx1, on_file_xp, sig):
         raise HTTPException(HTTPStatus.BAD_REQUEST, "Invalid ownership signature.")
     try:
         notes.update_username(username, share.hex(), share[33:].hex())
@@ -901,15 +927,18 @@ async def delete_registered_username(req: Request, username: str) -> RegisterUse
     """Frees `username` entirely (NoteStore.delete_username) - it goes back
     to being unclaimed, first-come-first-served for anyone, though its
     share is never registered again. Form body `sig` by the key on file over
-    "LNURLcash:unregister:<domain>:<username>" (see _proves) - there is no
-    proof-free case for deleting an address someone else may depend on."""
+    tagged_hash("LNURLcash/unregister", "<domain>:<username>") (see _proves)
+    - there is no proof-free case for deleting an address someone else may
+    depend on. A free or only held username is "unknown user", without
+    checking `sig`, and releases no hold (LUD-26)."""
     if not settings.username_registration_enabled:
         raise HTTPException(HTTPStatus.NOT_FOUND, "Not found")
-    sig = _required(await _form(req), "sig")
+    params = await _form(req)
     username = username.lower()
     on_file = notes.username_branch(username)
     if on_file is None:
-        raise HTTPException(HTTPStatus.NOT_FOUND, "unknown user")
+        raise HTTPException(HTTPStatus.BAD_REQUEST, "unknown user")
+    sig = _required(params, "sig")
     on_file_xp = _share_xp(on_file)
     if on_file_xp is None or not _proves("unregister", _domain(req), username, None, on_file_xp, sig):
         raise HTTPException(HTTPStatus.BAD_REQUEST, "Invalid ownership signature.")
@@ -948,33 +977,48 @@ def get_nip05(name: str | None = None) -> Nip05Response:
     return Nip05Response(names={name: pubkey_hex} if pubkey_hex is not None else {})
 
 
-@router.get("/.well-known/lnurlp/{username}", tags=["lnurlcash"], response_model=LnurlPayResponse | LnurlErrorResponse)
-async def get_lnaddress(req: Request, username: str) -> LnurlPayResponse:
-    """LUD-16 Lightning Address payRequest that mints lnurlcash bearer
-    notes: `withdrawLink` points at the withdrawRequest endpoint
-    (get_withdraw) that will recognize this mint's payment preimages -
-    paying the invoice from the callback makes `<withdrawLink>?k1=<preimage>`
-    a bearer note. The mint is payable at {settings.username}@{host} (see
-    the frontend one-pager), or at the reserved bare-domain `_@{host}` (see
-    _known_username) - this well-known alias is this mint's own fixed
-    identity's payRequest entry point.
+async def _mint_pubkey() -> str | None:
+    """LUD-25's `mintPubkey`: the key every note's certificate is signed
+    with (see signing.mint_pubkey). None while the funding source is
+    unconfigured or unreachable."""
+    return await mint_pubkey(settings.funding_source())
 
-    Also answers for any `username` registered via POST /p/{username}
-    (LUD-25's cx1 auto-mint - see get_pay_callback_for_username):
-    such a username's own callback is `/p/{username}` itself, a distinct
-    path rather than a query parameter on the fixed identity's `/p/cb` -
-    so get_pay_callback_for_username knows which registered branch to
-    derive into straight from the URL, no extra parameter needed.
-    Unregistered, unrecognized names still 404.
 
-    A registered username's payRequest is an ordinary Lightning Address:
-    it publishes no key of its share (LUD-26 dropped `text/cpub`), and a
-    payer's WALLET holding a note on this same mint sends the note itself
-    to the callback instead of paying an invoice (see
-    get_pay_callback_for_username's internal transfer). `<username>+<tag>`
-    is the same address (see _address_name)."""
+def _lnurlcash_fees() -> LnurlcashFees:
+    return LnurlcashFees(**settings.fees_json())
+
+
+@router.get(
+    "/.well-known/lnurlp/{username}",
+    tags=["lnurlcash"],
+    response_model=LnurlPayResponse | CheckCx1Response | LnurlErrorResponse,
+)
+async def get_lnaddress(req: Request, username: str, cx1: str | None = None) -> LnurlPayResponse | CheckCx1Response:
+    """LUD-16 Lightning Address payRequest that mints lnurlcash notes,
+    carrying LUD-25's `lnurlcash` object: `withdrawLink` (the
+    withdrawRequest endpoint, get_withdraw), `mintPubkey` and `fees`. This
+    mint's own fixed identity - settings.username, LUD-16's default `_`, and
+    always `mint` (LUD-26: a WALLET finds the mint from the domain alone) -
+    is the mint payRequest, with `commentAllowed` 64 for the `cp1` naming the
+    note to credit (see _pay_callback).
+
+    Also answers for any `username` registered via POST (LUD-26's auto-mint
+    - see get_pay_callback_for_username), whose own callback is
+    `/p/{username}`. Such a payRequest is an ordinary Lightning Address with
+    the same `lnurlcash` object, and no `commentAllowed`, so it is no mint
+    payRequest: a payment there auto-mints on the owner's share, and a
+    payer's WALLET holding a note on this same mint POSTs the note itself to
+    the callback instead of paying an invoice (post_internal_transfer).
+    `<username>+<tag>` is the same address (see _address_name). Free, held
+    and unrecognized names are "unknown user".
+
+    At the mint's own address, `?cx1=` is LUD-26's check instead (see
+    _check_cx1)."""
     username = _address_name(username)
-    registered = _known_username(username) or _registered_username_branch(username) is not None
+    own = _known_username(username)
+    if own and cx1 is not None and settings.username_registration_enabled:
+        return _check_cx1(cx1)
+    registered = own or _registered_username_branch(username) is not None
     if not registered and settings.username_registration_enabled:
         # held for an address fee (LUD-26): published once it is paid, so
         # a lookup is also what notices a payment the poll no longer asks about
@@ -984,44 +1028,53 @@ async def get_lnaddress(req: Request, username: str) -> LnurlPayResponse:
     if not registered:
         raise HTTPException(HTTPStatus.NOT_FOUND, "unknown user")
     base, host = settings.public_base_url_and_host(str(req.base_url))
-    metadata_entries = [
-        ["text/plain", f"Mint an lnurlcash bearer note on {host}"],
-        # echoes back whichever name was actually queried (settings.username,
-        # the reserved `_`, or a registered username), not always the
-        # former - a WALLET that resolved this identity by any of those
-        # names should see that same identity confirmed here
-        ["text/identifier", f"{username}@{host}"],
-    ]
-    # a SERVICE that omits this entry is assumed fee-free per spec, so it's
-    # only added when there's actually a fee to disclose. The mint's own
-    # payRequest (mint@<domain>, where LUD-26 has a WALLET look) also
-    # carries the address fee as a third value
-    fees_entry = settings.mint_fees_entry(with_address_fee=_known_username(username))
-    if fees_entry is not None:
-        metadata_entries.append(["text/plain", fees_entry])
-    metadata = json.dumps(metadata_entries)
+    metadata = json.dumps(
+        [
+            ["text/plain", f"Mint an lnurlcash bearer note on {host}"],
+            # echoes back whichever name was actually queried (settings.username,
+            # `_`, `mint`, or a registered username) - a WALLET that resolved
+            # this identity by any of those names should see it confirmed here
+            ["text/identifier", f"{username}@{host}"],
+        ]
+    )
     # a registered (non-fixed-identity) username's callback is its own
-    # path, /p/{username} (get_pay_callback_for_username), rather than a
-    # query parameter tacked onto the fixed identity's /p/cb - so which
-    # branch to auto-derive into if the payer's WALLET doesn't supply its
-    # own comment is already in the URL, no extra parameter needed
-    callback = f"{base}/p/cb" if _known_username(username) else f"{base}/p/{username}"
+    # path, /p/{username} (get_pay_callback_for_username), so which share to
+    # auto-mint into is already in the URL, no extra parameter needed
+    callback = f"{base}/p/cb" if own else f"{base}/p/{username}"
     # NIP-57: a registered username can be zapped - the note lands on its
-    # own branch with no comment needed, and the receipt is what tells the
-    # zapper it landed. The fixed identity has no branch to land on.
-    zappable = _zaps_offered() and not _known_username(username)
+    # own share with no comment needed, and the receipt is what tells the
+    # zapper it landed. The fixed identity has no share to land on.
+    zappable = _zaps_offered() and not own
     return LnurlPayResponse(
         callback=callback,
         minSendable=_min_sendable_msat(),
         maxSendable=settings.max_sendable_msat,
         metadata=metadata,
-        withdrawLink=f"{base}/w",
-        # a registered username always auto-mints on its own branch and
-        # ignores any comment (see _pay_callback), so it invites none
-        commentAllowed=64 if _known_username(username) else None,
+        # a mint payRequest is one with a comment of at least 64; a
+        # registered address mints onto its own share, so it takes none and
+        # is no mint payRequest (LUD-26)
+        commentAllowed=64 if own else None,
         allowsNostr=True if zappable else None,
         nostrPubkey=settings.nostr_pubkey() if zappable else None,
+        lnurlcash=LnurlcashPay(withdrawLink=f"{base}/w", mintPubkey=await _mint_pubkey(), fees=_lnurlcash_fees()),
     )
+
+
+def _check_cx1(cx1: str) -> CheckCx1Response:
+    """LUD-26's check, GET /.well-known/lnurlp/mint?cx1=: the username a
+    share is registered or held under (compared decoded: chain code and
+    P), else "cx1 already used" if its x(P) was accepted before, else
+    "unknown cx1" - so a recovering WALLET finds a share's username from
+    its cx1 alone."""
+    share = bech32m.decode_cx1(cx1)
+    if share is None:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, "Invalid cx1.")
+    registration = notes.registration_of(share.hex())
+    if registration is not None:
+        return CheckCx1Response(username=registration[0])
+    if notes.key_accepted(share[33:].hex()):
+        raise HTTPException(HTTPStatus.BAD_REQUEST, "cx1 already used")
+    raise HTTPException(HTTPStatus.BAD_REQUEST, "unknown cx1")
 
 
 async def _mint_address_response(req: Request, username: str) -> LnurlMintAddressResponse:
@@ -1097,49 +1150,81 @@ async def get_mint_address(req: Request, username: str) -> LnurlMintAddressRespo
     raise HTTPException(HTTPStatus.NOT_FOUND, "unknown user")
 
 
+# how many keys after a registered share's next index a mint `comment` may
+# not name: LUD-26's recovery gap limit, so nobody can hide a share's later
+# notes by naming its next keys in invoices they never pay
+_SHARE_LOOKAHEAD = 20
+
+# the lookahead keys of each registered share, by the cx1 hex on file: the
+# next index they were derived from, and their hex(Q)s - rederived only when
+# that share's next index moves (see _names_share_key)
+_share_keys: dict[str, tuple[int, frozenset[str]]] = {}
+
+
+def _names_share_key(note_id: str) -> bool:
+    """Whether `note_id` is one of the next keys of a registered share,
+    which anybody can compute from its public cx1. Named in mint invoices
+    nobody pays, they would burn one by one and hide the share's later
+    notes from recovery, so LUD-26 refuses them in a mint `comment`."""
+    if not settings.username_registration_enabled:
+        return False
+    found = False
+    live = set()
+    for cx1_hex, next_index in notes.list_shares():
+        cached = _share_keys.get(cx1_hex)
+        if cached is None or cached[0] != next_index:
+            keys = (_share_note_id(cx1_hex, i) for i in range(next_index, next_index + _SHARE_LOOKAHEAD))
+            cached = (next_index, frozenset(key for key in keys if key is not None))
+            _share_keys[cx1_hex] = cached
+        found = found or note_id in cached[1]
+        live.add(cx1_hex)
+    for stale in set(_share_keys) - live:
+        _share_keys.pop(stale, None)
+    return found
+
+
+def _mint_answer(req: Request, payment_hash: str, pr: str, credit_msat: int) -> LnurlPayActionResponse:
+    """A mint invoice's answer: the invoice, the `credit` it quotes and,
+    where VERIFY_ENABLED, its LUD-21 `verify` - an unguessable token, never
+    the payment hash the payer's wallet (and anyone it shows the invoice
+    to) knows (LUD-25). The same for every retry."""
+    verify = None
+    if settings.verify_enabled:
+        base = settings.public_base_url(str(req.base_url))
+        verify = f"{base}/verify/{notes.mint_token(payment_hash)}"
+    return LnurlPayActionResponse(pr=pr, verify=verify, lnurlcash=LnurlcashCredit(credit=credit_msat))
+
+
 async def _pay_callback(
     req: Request,
     amount: int,
     comment: str | None,
     nostr: str | None,
     username: str | None,
-    branch: bytes | None,
 ) -> LnurlPayActionResponse:
-    """LUD-06 callback: returns an invoice for `amount` msat whose preimage
-    this mint generated itself (see node.create_invoice) - once the invoice
-    settles, that preimage is an outstanding bearer note worth `amount`
-    minus the advertised mint fee, if any (see _mint_fee_msat). Shared by
-    get_pay_callback (this mint's own fixed identity, `username`/`branch`
-    both None) and get_pay_callback_for_username (a cx1-registered
-    Lightning Address, `branch` its own derivation branch, already
-    resolved and lowercased by the caller - see that function's own
-    docstring for why the split exists).
+    """LUD-06 callback: an invoice for `amount` msat that, once paid,
+    credits a note with its quoted `credit` - amount - base_msat -
+    floor(amount * ppm / 1e6), exactly (LUD-25's Fees). Shared by
+    get_pay_callback (this mint's own fixed identity, `username` None) and
+    get_pay_callback_for_username (a cx1-registered Lightning Address,
+    already resolved and lowercased by the caller).
 
-    `comment` (LUD-12) names the note to credit, per LUD-25's Minting: a
-    `cp1<Q>` the WALLET generated, or a bearer note's hex `h` (the short
-    form - see spend.decode_note), and once this invoice settles the note
-    is credited at that Q (see settle_mint). The payment preimage then
-    redeems nothing, closing the race a routing node forwarding this
-    invoice would otherwise win by learning it. A comment of any other
-    shape never falls back to a preimage-keyed note: without a registered
-    branch there is no other key to mint under, so it is rejected outright.
+    For the fixed identity, `comment` (LUD-12) names the note to credit,
+    per LUD-25's Minting: a `cp1<Q>` the WALLET generated, or a bearer
+    note's hex `h` (the short form - see spend.decode_note). It is answered
+    by its state before an invoice exists for it: a used Q is refused as a
+    swap's `p` would be ("already in use", or "pending" while another open
+    mint invoice names it), except the same request again - the same Q and
+    amount as an open invoice - which is a retry, answered with that
+    invoice. One of a registered share's next keys is refused too (see
+    _names_share_key). The payment preimage then redeems nothing.
 
-    `comment` is REQUIRED for the fixed identity (`branch` is None), same
-    as ever - but for a registered username it is IGNORED: this mint
-    credits the next unused note of that username's share itself, picked
-    when the invoice settles (NoteStore.settle_mint, LUD-26's Crediting) -
-    no WALLET involvement needed at receive time at all. Honoring a payer-supplied output there
-    would mint the payment to whoever named it rather than the address
-    owner (and a human message that happened to be 64 hex chars would
-    lock it behind a preimage nobody holds), so get_lnaddress doesn't
-    advertise `commentAllowed` for it, and one sent anyway is dropped
-    rather than refused.
+    For a registered username, `comment` is ignored: this mint credits the
+    next unused note of that username's share itself, picked when the
+    invoice settles (NoteStore.settle_mint, LUD-26's Crediting).
 
-    `verify` (LUD-21, only advertised if VERIFY_ENABLED) lets a wallet with
-    no node of its own poll settlement status - see verify_invoice. Safe to
-    always offer now that every mint uses comment protection - the
-    preimage verify_invoice could hand out is never the note's bearer
-    secret.
+    Mint invoices expire after MINT_INVOICE_EXPIRY_SECONDS: an open one
+    holds its Q pending, and an expired one burns it.
 
     `nostr` (NIP-57) is a zap request, a kind 9734 event as JSON, only
     taken for a registered username on a mint with NOSTR_KEY set (see
@@ -1149,19 +1234,22 @@ async def _pay_callback(
     publish_zap_receipts)."""
     if settings.sunset_mint:
         raise HTTPException(HTTPStatus.BAD_REQUEST, "This mint is sunsetting - minting is disabled.")
+    # LUD-25's floor comes first: it is the one reason a WALLET acts on
+    credit_msat = settings.mint_credit_msat(amount)
+    if credit_msat < MIN_NOTE_MSAT:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, INSUFFICIENT_VALUE)
     if amount < settings.min_sendable_msat:
         raise HTTPException(HTTPStatus.BAD_REQUEST, "Amount too low.")
     if amount > settings.max_sendable_msat:
         raise HTTPException(HTTPStatus.BAD_REQUEST, "Amount too high.")
-    net_amount_msat = amount - _mint_fee_msat(amount)
-    if net_amount_msat < settings.min_mint_msat:
+    if credit_msat < settings.min_mint_msat:
         raise HTTPException(
             HTTPStatus.BAD_REQUEST, f"Amount too low to mint a note (min {settings.min_mint_msat} msat net of fees)."
         )
 
     zap_request: str | None = None
     if nostr is not None:
-        if not _zaps_offered() or branch is None:
+        if not _zaps_offered() or username is None:
             raise HTTPException(HTTPStatus.BAD_REQUEST, "Zaps are not offered for this address.")
         _, problem = nostr_module.validate_zap_request(nostr, amount)
         if problem is not None:
@@ -1169,27 +1257,33 @@ async def _pay_callback(
         zap_request = nostr
 
     note_id: str | None = None
-    if branch is not None:
-        # registered username: any comment is ignored - the note is the
-        # share's next unused one, picked when this invoice settles (see
-        # NoteStore.settle_mint), never now, so an unpaid invoice leaves no
-        # unused index behind (LUD-26's Crediting)
-        assert username is not None
-    else:
-        decoded = spend.decode_note(comment) if comment is not None else None
-        if decoded is None:
+    if username is None:
+        note_id = spend.decode_note(comment) if comment is not None else None
+        if note_id is None:
             raise HTTPException(
                 HTTPStatus.BAD_REQUEST,
                 "Missing or malformed comment: a cp1<Q>, or a bearer note's hex-encoded "
                 "32-byte hash, is required to mint.",
             )
-        note_id = decoded
+        state = await _note_state(note_id)
+        if state.kind == "pending":
+            open_mint = notes.open_mint(note_id)
+            if open_mint is not None and open_mint.requested_msat == amount:
+                return _mint_answer(req, open_mint.payment_hash, open_mint.pr, open_mint.credit_msat)
+        _fresh(state)
+        if _names_share_key(note_id):
+            raise HTTPException(
+                HTTPStatus.BAD_REQUEST,
+                "That key belongs to a registered Lightning Address: mint with a key of your own.",
+            )
     funding_source = _funding_source()
     try:
-        if zap_request is None:
-            pr, preimage = await create_invoice(amount, funding_source)
-        else:
-            pr, preimage = await create_invoice(amount, funding_source, description_for_hash=zap_request)
+        pr, preimage = await create_invoice(
+            amount,
+            funding_source,
+            description_for_hash=zap_request,
+            expiry_secs=MINT_INVOICE_EXPIRY_SECONDS,
+        )
     except Exception as exc:
         # exc's own text (backend error bodies, connection info, ...) is
         # never handed back on the wire - see log_internal_error
@@ -1198,51 +1292,62 @@ async def _pay_callback(
     # is sha256(preimage); the spark backend cannot - its SSP generates
     # and holds the preimage (see spark.py's module docstring) - and
     # returns None instead, so there the hash is read straight off the
-    # invoice itself. The preimage never becomes a note's spend now
-    # that comment protection is mandatory, and is discarded here, per
-    # the spec's storing-hashes-not-secrets guidance - only the payment
-    # hash and the invoice itself (for LUD-21 verify) are stored. The
-    # invoice itself is for the full `amount` (what the payer actually
-    # pays); the note it produces is credited net of the mint fee.
+    # invoice itself. The preimage never becomes a note's spend and is
+    # discarded here, per the spec's storing-hashes-not-secrets guidance -
+    # only the payment hash and the invoice itself (for LUD-21 verify) are
+    # stored. The invoice is for the full `amount` (what the payer pays);
+    # the note it produces is credited as quoted.
     payment_hash = sha256(preimage).hexdigest() if preimage is not None else _created_invoice_payment_hash(pr)
     try:
         notes.create_mint(
             payment_hash,
             pr,
-            net_amount_msat,
+            credit_msat,
             note_id,
             zap_request=zap_request,
-            username=username if branch is not None else None,
+            username=username,
+            requested_msat=amount,
         )
     except ValueError as exc:
         raise HTTPException(HTTPStatus.BAD_REQUEST, str(exc))
-    # built from settings, not req.url_for (which is Host-header-derived,
-    # spoofable via a plain Host header even behind a proxy - see
-    # config.py's own public_base_url docstring) - same as get_lnaddress
-    base = settings.public_base_url(str(req.base_url))
-    verify = f"{base}/verify/{payment_hash}" if settings.verify_enabled else None
-    return LnurlPayActionResponse(pr=pr, verify=verify)
+    return _mint_answer(req, payment_hash, pr, credit_msat)
+
+
+def _refuse_k1_at_pay_callback(req: Request) -> None:
+    """LUD-26: a spend at a pay callback is only ever an internal transfer's
+    POST to a registered Lightning Address - never in a URL."""
+    if "k1" in req.query_params:
+        raise HTTPException(
+            HTTPStatus.BAD_REQUEST, "A k1 is only accepted in an internal transfer: a POST to a Lightning Address."
+        )
 
 
 @router.get("/p/cb", tags=["lnurlcash"], response_model=LnurlPayActionResponse | LnurlErrorResponse)
 async def get_pay_callback(
     req: Request, amount: int, comment: str | None = None, nostr: str | None = None
 ) -> LnurlPayActionResponse:
-    """LUD-06 callback for this mint's own fixed identity
-    (settings.username/the bare-domain `_` - see get_lnaddress). No
-    `username` in the path here: this is the one payRequest entry point
-    that was never a registered address to begin with, so there is
-    nothing for get_pay_callback_for_username's path parameter to name.
-    See _pay_callback for the shared logic (comment protection, LUD-21
-    verify, NIP-57 zaps - always refused here, since zaps need a branch
-    for the note to land on, see _zaps_offered)."""
-    return await _pay_callback(req, amount, comment, nostr, username=None, branch=None)
+    """LUD-06 callback for this mint's own fixed identity, the mint
+    payRequest (settings.username, `_` and `mint` - see get_lnaddress). See
+    _pay_callback for the shared logic (the comment naming the note, the
+    quoted credit, LUD-21 verify, NIP-57 zaps - always refused here, since
+    zaps need a share for the note to land on, see _zaps_offered)."""
+    _refuse_k1_at_pay_callback(req)
+    return await _pay_callback(req, amount, comment, nostr, username=None)
+
+
+@router.post("/p/cb", tags=["lnurlcash"], response_model=LnurlErrorResponse)
+async def post_pay_callback() -> InternalTransferResponse:
+    """The mint payRequest takes no note: LUD-26 transfers only to a
+    registered Lightning Address."""
+    raise HTTPException(
+        HTTPStatus.BAD_REQUEST, "This is the mint payRequest: an internal transfer goes to a Lightning Address."
+    )
 
 
 @router.get(
     "/p/{username}",
     tags=["lnurlcash"],
-    response_model=LnurlPayActionResponse | InternalTransferResponse | LnurlErrorResponse,
+    response_model=LnurlPayActionResponse | LnurlErrorResponse,
 )
 async def get_pay_callback_for_username(
     req: Request,
@@ -1250,56 +1355,75 @@ async def get_pay_callback_for_username(
     amount: int,
     comment: str | None = None,
     nostr: str | None = None,
-    k1: str | None = None,
-) -> LnurlPayActionResponse | InternalTransferResponse:
+) -> LnurlPayActionResponse:
     """LUD-06 callback for a cx1-registered Lightning Address
     (get_lnaddress's own callback for a registered `username`, never a
     payer's choice to redirect elsewhere - a request naming a `username`
-    nobody registered 404s here exactly like an unknown one anywhere
-    else). Declared after GET /p/cb above so an exact match on that
-    literal path is always tried first - Starlette resolves routes in
-    registration order, and `{username}` would otherwise happily capture
-    the literal string "cb" too. See _pay_callback for the shared logic.
-
-    With a `k1` in place of an invoice request, this is LUD-26's internal
-    transfer instead (see _internal_transfer)."""
+    nobody registered is "unknown user" exactly like an unknown one anywhere
+    else). Declared after GET /p/cb above so an exact match on that literal
+    path is always tried first - Starlette resolves routes in registration
+    order, and `{username}` would otherwise happily capture the literal
+    string "cb" too. See _pay_callback for the shared logic; an internal
+    transfer is a POST (post_internal_transfer)."""
+    _refuse_k1_at_pay_callback(req)
     username = _address_name(username)
-    branch_hex = _registered_username_branch(username)
-    if branch_hex is None or _known_username(username):
+    if _known_username(username):
+        return await _pay_callback(req, amount, comment, nostr, username=None)
+    if _registered_username_branch(username) is None:
         raise HTTPException(HTTPStatus.NOT_FOUND, "unknown user")
-    if k1 is not None:
-        return await _internal_transfer(username, amount, k1)
-    return await _pay_callback(req, amount, comment, nostr, username=username, branch=bytes.fromhex(branch_hex))
+    return await _pay_callback(req, amount, comment, nostr, username=username)
 
 
-async def _internal_transfer(username: str, amount: int, k1: str) -> InternalTransferResponse:
+@router.post(
+    "/p/{username}",
+    tags=["lnurlcash"],
+    response_model=InternalTransferResponse | LnurlErrorResponse,
+)
+async def post_internal_transfer(req: Request, username: str) -> InternalTransferResponse:
     """LUD-26's internal transfer: a WALLET holding a note on this mint pays
-    a registered Lightning Address with the note itself. Handled as a
-    rotate whose output this mint picks - verified like any spend, a retry
+    a registered Lightning Address with the note itself, a form-encoded POST
+    to its callback carrying `amount` and exactly one `k1`, and neither `p`
+    nor `pr` - in the body alone, so the spend stays out of the URL. Handled
+    as a rotate whose output this mint picks - verified like any spend,
+    answered by its note's state, a retry (the same Q to the same username)
     answered as the first - it burns the note and credits its full value,
     free of fees, to the share's next unused note, which the payer never
-    learns. `amount` MUST be the note's full value, within the address's
-    sendable range: a payer splits off the exact amount first."""
+    learns. `amount` MUST be the note's full value, msat remainder included,
+    within the address's sendable range: a payer splits off the exact
+    amount first."""
+    params = _body_pairs(await req.body())
+    if _params(params, "p") or _params(params, "pr"):
+        raise HTTPException(HTTPStatus.BAD_REQUEST, "An internal transfer carries no p and no pr.")
+    k1s = _params(params, "k1")
+    if len(k1s) != 1:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, "An internal transfer spends exactly one k1.")
+    amounts = _params(params, "amount")
+    if not amounts:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, "Missing amount.")
+    amount = _msat(amounts[0])
+    username = _address_name(username)
+    if _known_username(username) or _registered_username_branch(username) is None:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, "unknown user")
     if amount < _min_sendable_msat() or amount > settings.max_sendable_msat:
         raise HTTPException(HTTPStatus.BAD_REQUEST, "Amount outside what this address accepts.")
     try:
-        note_id, amount_msat, spent, pending = await _verified_note(k1)
+        note_id, state = await _verified_note(k1s[0])
     except _Rejected as exc:
         raise HTTPException(HTTPStatus.BAD_REQUEST, exc.reason)
+    # a retry, the same note to the same username, gets its original answer
     burn = notes.find_burn([note_id])
-    if burn is not None and notes.burn_recipient([note_id]) == username and burn[2] == amount:
+    if burn is not None and burn.to_username == username and burn.outputs[0][1] == amount:
         return InternalTransferResponse()
-    if spent:
-        raise HTTPException(HTTPStatus.BAD_REQUEST, "already in use")
-    if pending:
-        raise HTTPException(HTTPStatus.BAD_REQUEST, "pending")
-    if amount != amount_msat:
+    value_msat = _outstanding(state)
+    if amount != value_msat:
         raise HTTPException(
-            HTTPStatus.BAD_REQUEST, f"amount must be the note's full value, {amount_msat} msat - split it first."
+            HTTPStatus.BAD_REQUEST, f"amount must be the note's full value, {value_msat} msat - split it first."
         )
     try:
         credited = notes.transfer_to_username([note_id], username, amount, _share_note_id)
-    except (ValueError, PendingNoteError, OutputCollisionError) as exc:
+    except PendingNoteError:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, PENDING)
+    except ValueError as exc:
         raise HTTPException(HTTPStatus.BAD_REQUEST, str(exc))
     logging.info(f"TRANSFER {note_id} -> {username}: {credited} {amount} msat")
     return InternalTransferResponse()
@@ -1320,73 +1444,94 @@ async def _verify_response(
     return LnurlPayVerifyResponse(settled=settled, preimage=preimage, pr=pr)
 
 
-@router.get("/verify/{payment_hash}", tags=["lnurlcash"], response_model=LnurlPayVerifyResponse | LnurlErrorResponse)
-async def verify_invoice(payment_hash: str) -> LnurlPayVerifyResponse:
-    """LUD-21: reports whether an invoice this mint issued (via /p/cb) or
-    paid out (a melt, via /w/cb - LUD-25) has settled - looked up by
-    payment_hash, unguessable but not itself secret, same as any other
-    LUD-21 verify. Served only while VERIFY_ENABLED is on: unlike the
-    usual ecosystem convention (where such a flag merely gates whether
-    callbacks *advertise* the URL), false here disables the endpoint
-    entirely (404) - deliberately, because for a mint the response's
-    `preimage` is not mere proof of payment but the bearer note's spend
-    secret itself (see below), so an operator who doesn't want it served
-    needs a real off switch, not just a hidden URL. mint_pr and melt_pr
-    are separate tables keyed by two different invoices' payment hashes,
-    so a lookup can never accidentally match the wrong direction.
+@router.get("/verify/{token}", tags=["lnurlcash"], response_model=LnurlPayVerifyResponse | LnurlErrorResponse)
+async def verify_invoice(token: str) -> LnurlPayVerifyResponse:
+    """LUD-21: reports whether an invoice this mint issued (a mint, via
+    /p/cb or a Lightning Address) or paid (a melt, via /w/cb - LUD-25) has
+    settled - looked up by the unguessable token handed out with it, never
+    by the payment hash, which the payer's wallet and anyone it shows the
+    invoice to knows (LUD-25). A mint's verify is served only while
+    VERIFY_ENABLED is on; a melt's is LUD-25's own, always on.
 
-    For a mint that skipped LUD-25 comment protection (see get_pay_callback),
-    `preimage`, once settled, IS the bearer note's spend secret (see
-    LUD-25's Minting a bearer note from a payRequest) - which is exactly
-    why this endpoint refuses to serve one for that mint's payment_hash at
-    all (see below): unlike the case a wallet with no node of its own
-    needs it, serving it here would hand the note to ANY holder of the
-    invoice (a bystander seeing the QR, a screenshot, a log line), not
-    just the payer, the instant it settles. A mint that used comment
-    protection has no such issue - `preimage` there redeems nothing, the
-    note's spend secret is the WALLET-held `secret` behind `comment`
-    instead - so `preimage` is served normally, fetched live from the
-    funding source rather than cached (see _mint_preimage), for whatever
-    ordinary proof-of-payment use a wallet with no node of its own has for
-    it.
+    A mint's `preimage`, once settled, redeems nothing - the note's spend is
+    the WALLET-held secret behind `comment`, or a share's key - and is
+    served for whatever ordinary proof-of-payment use a wallet with no node
+    of its own has for it, fetched live from the funding source rather than
+    cached (see _mint_preimage).
 
-    For a melt, `preimage` is simply that outgoing payment's own settlement
-    proof (see _melt_preimage) - not a bearer secret at all, since the
-    note(s) that funded it are already burned by the time anyone could use
-    it. Because a BOLT-11 `pr` commits to payment_hash = sha256(preimage),
-    anyone holding both can independently confirm the melt without trusting
-    this mint's word for it, per LUD-25's melt verify."""
-    if not settings.verify_enabled:
+    A melt's answers `settled: false` while its payment is in flight,
+    `settled: true` with that outgoing payment's preimage once its note is
+    burned (see _melt_preimage) - since a BOLT-11 `pr` commits to
+    payment_hash = sha256(preimage), anyone holding both can confirm the
+    melt without trusting this mint's word for it - and "Not found" once its
+    payment failed and the note was restored: the token was revoked then,
+    and a WALLET looks the note up to see it outstanding again. A melt into
+    this mint's own address fee invoice is settled at once."""
+    found = notes.verify_token(token)
+    if found is None:
         raise HTTPException(HTTPStatus.NOT_FOUND, "Not found")
-    pr = notes.mint_pr(payment_hash)
-    if pr is not None:
-        # per spec, SERVICE MUST NOT offer verify for a mint's payment hash
-        # in the no-comment fallback - there `preimage` IS the bearer
-        # note's entire spend secret, and this endpoint is unauthenticated
-        # by design (see NoteStore.mint_uses_comment)
-        if not notes.mint_uses_comment(payment_hash):
+    payment_hash, kind = found
+    if kind == "mint":
+        pr = notes.mint_pr(payment_hash)
+        if pr is None or not settings.verify_enabled:
             raise HTTPException(HTTPStatus.NOT_FOUND, "Not found")
         return await _verify_response(payment_hash, pr, _mint_settled, _mint_preimage)
-    fee = notes.address_fee(payment_hash)
-    if fee is not None:
+    if kind == "address_fee":
+        fee = notes.address_fee(payment_hash)
+        if fee is None:
+            raise HTTPException(HTTPStatus.NOT_FOUND, "Not found")
         # an address fee's preimage is mere proof of payment: it redeems nothing
         return await _verify_response(payment_hash, fee[0], _address_fee_settled, _mint_preimage)
     pr = notes.melt_pr(payment_hash)
-    if pr is not None:
-        return await _verify_response(payment_hash, pr, _melt_settled, _melt_preimage)
-    raise HTTPException(HTTPStatus.NOT_FOUND, "Not found")
+    if pr is None:
+        raise HTTPException(HTTPStatus.NOT_FOUND, "Not found")
+    settled = await _melt_settled(payment_hash)
+    # neither settled nor holding its note: the payment failed and the note
+    # is outstanding again (LUD-25)
+    if not settled and not notes.melt_pending(payment_hash):
+        raise HTTPException(HTTPStatus.NOT_FOUND, "Not found")
+    preimage = await _melt_preimage(payment_hash) if settled else None
+    return LnurlPayVerifyResponse(settled=settled, preimage=preimage, pr=pr)
 
 
-async def _certificate(
-    note_id_hex: str, amount_msat: int, funding_source: LightningBackendConfig, domain: str
-) -> str | None:
+# why a note can't be described or minted right now: LUD-25 makes certifying
+# every outstanding note a MUST, so a note this mint can't certify is never
+# described, nor minted by a swap
+_CERTIFICATES_UNAVAILABLE = "Notes cannot be certified right now - try again later."
+
+
+async def _certificate(note_id_hex: str, amount_msat: int, domain: str) -> str:
     """This mint's Offline-verification certificate for a note, `cs1<...>`
-    over (domain, Q, amount) - every note has a public Q, so every note gets
-    one. None if signing isn't available right now (see sign_note)."""
-    raw = await sign_note(note_id_hex, domain, amount_msat, funding_source)
-    if raw is None:
-        return None
-    return bech32m.encode_cs1(amount_msat, bytes.fromhex(raw))
+    over (domain, Q, amount, t), signed at this mint's own clock's now
+    (LUD-25). Raises if signing isn't available right now (see sign_note)."""
+    signed = await sign_note(note_id_hex, domain, amount_msat, settings.funding_source())
+    if signed is None:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, _CERTIFICATES_UNAVAILABLE)
+    signature, t = signed
+    return bech32m.encode_cs1(amount_msat, signature, t)
+
+
+def _body_pairs(body: bytes) -> list[tuple[str, str]]:
+    """An application/x-www-form-urlencoded body as ordered pairs: `k1`, `p`
+    and `amount` repeat in a swap, and only their order among themselves
+    matters (LUD-25)."""
+    return parse_qsl(body.decode(errors="replace"), keep_blank_values=True)
+
+
+def _params(pairs: list[tuple[str, str]], name: str) -> list[str]:
+    """Every value of a repeated parameter, in order."""
+    return [value for key, value in pairs if key == name]
+
+
+_MSAT = re.compile(r"^[0-9]{1,18}$")
+
+
+def _msat(value: str) -> int:
+    """A positive whole number of millisatoshis, as LUD-25 requires of every
+    swap `amount`."""
+    if not _MSAT.match(value) or int(value) < 1:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, "amount must be a positive whole number of msat.")
+    return int(value)
 
 
 @router.get("/w", tags=["lnurlcash"], response_model=LnurlWithdrawResponse | LnurlErrorResponse)
@@ -1394,368 +1539,305 @@ async def get_withdraw(
     req: Request,
     k1: str | None = None,
     p: str | None = None,
-    amount: int | None = None,
 ) -> LnurlWithdrawResponse:
-    """LUD-03 withdrawRequest for a bearer note. Purely informational: it
-    never burns or alters the note (which is what makes it safe for any
-    wallet to inspect a note's value without consuming it), so the mutating
-    callback below lives on a distinct URL, as the spec requires.
-    minWithdrawable == maxWithdrawable states the note's value
-    authoritatively.
+    """LUD-03 withdrawRequest for a note. Purely informational: it never
+    burns or alters the note (which is what makes it safe for any wallet to
+    inspect a note's value without consuming it), so the mutating callback
+    below lives on a distinct URL, as the spec requires. A note URL's own
+    `amount` and `c` ride along and are ignored here.
 
     Exactly one of `k1`/`p` must be given. With `k1` - a `ck1`, a `cw1`, or
     a bearer note's hex preimage - the spend is verified in full against
     its note first (see _verified_note), per LUD-25, so a WALLET checking a
     received note learns whether its spend actually opens it; a script
     path's own failure reason (a timelock not yet due, ...) is passed on.
-    The response's `k1` MUST echo the literal value it was queried with, so
-    a wallet can copy it verbatim into a new note URL or the callback.
+    The response's `k1` MUST echo the literal value it was queried with.
 
-    `p` (LUD-25's "Checking a note without exposing it") is the note's
+    `p` (LUD-25's "Looking up a note without exposing it") is the note's
     `cp1`, or a bearer note's hex `h`, accepted here in place of `k1` and
-    ONLY here, never at /w/cb. The response then omits `k1` (see
-    LnurlWithdrawResponse). An unknown `p` gets the same response as an
-    unknown `k1`; a retained spent note returns "already in use" with
-    either lookup form.
+    ONLY here, never at /w/cb. The response then omits `k1`.
 
-    `amount` is accepted only because a note's URL encodes a
-    (wallet-declared, unauthoritative) value as `?k1=...&amount=...` - it
-    MUST be ignored here, never as a stand-in for the actual note value.
-
-    `mintPubkey` (LUD-25 Offline verification) is advertised here rather
-    than on the payRequest side: a wallet paying the mint invoice can
-    already recover this mint's node id from the invoice's own signature,
-    so a freshly minted note needs no separate field - only notes obtained
-    via this endpoint's callback (rotate/split/merge, which have no
-    invoice) do.
-
-    `c` (LUD-25 Offline verification) is a ready-made `cs1` certificate
-    for the note, so a WALLET need not force a rotate just to obtain one,
-    and a recovery scan probing `?p=cp1<pk_i>` gets one for free. A
-    certificate isn't a spend authorization - just this mint's signature
-    over (Q, amount) - so handing one out for `p` never requires proof the
-    caller holds the note's spend."""
+    Every Q is answered by its state (LUD-25): a Q this mint never credited
+    is "unknown note"; an outstanding note is worth its value, with a `cs1`
+    certificate `c` under `lnurlcash`; a burned or pending note is worth 0
+    with no certificate - never advertised as withdrawable, yet still a
+    note, which a LUD-26 recovery scan counts as a used index.
+    `minWithdrawable` is the value rounded down to whole satoshis (see
+    melt_bounds), and `payLink` (LUD-19) the mint payRequest."""
     if (k1 is None) == (p is None):
         raise HTTPException(HTTPStatus.BAD_REQUEST, "Specify exactly one of k1 or p.")
-
     if k1 is not None:
         try:
-            note_id, amount_msat, spent, _ = await _verified_note(k1)
+            note_id, state = await _verified_note(k1)
         except _Rejected as exc:
-            reason = exc.reason if exc.reason != _INVALID_K1 else "Unknown note."
-            raise HTTPException(HTTPStatus.BAD_REQUEST, reason)
+            raise HTTPException(HTTPStatus.BAD_REQUEST, exc.reason)
     else:
         assert p is not None
-        ref = await _note_by_ref(p)
-        record = notes.note_record(ref) if ref is not None else None
-        if ref is None or record is None:
-            raise HTTPException(HTTPStatus.BAD_REQUEST, "Unknown note.")
-        note_id = ref
-        amount_msat, _, spent, _ = record
-    # a note names its own spent state: disclosed, while keeping the spend
-    # itself off the wire
-    # what a LUD-26 recovery scan counts as a used index (LUD-25)
-    if spent:
-        raise HTTPException(HTTPStatus.BAD_REQUEST, "already in use")
-    # a note reserved by an in-flight melt (NoteStore.mark_pending) must
-    # not be advertised as withdrawable: every mutating callback rejects
-    # it with reason "pending" per spec, so an informational endpoint
-    # claiming min=max=full value meanwhile would be lying - exactly the
-    # lie a sell-during-melt scam needs (buyer inspects /w, pays out of
-    # band, the melt settles, the note is gone). Same rejection shape as
-    # /w/cb's own, per the spec's distinct "pending" reason.
-    if notes.note_pending(note_id):
-        raise HTTPException(HTTPStatus.BAD_REQUEST, "pending")
+        ref = spend.decode_note(p)
+        if ref is None:
+            raise HTTPException(HTTPStatus.BAD_REQUEST, "Invalid p.")
+        note_id, state = ref, await _note_state(ref)
+    if state.kind == "unknown":
+        raise HTTPException(HTTPStatus.BAD_REQUEST, UNKNOWN_NOTE)
+    signer = await _mint_pubkey()
+    if signer is None:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, _CERTIFICATES_UNAVAILABLE)
+    value_msat, c = 0, None
+    if state.kind == "outstanding":
+        value_msat = state.amount_msat
+        c = await _certificate(note_id, value_msat, _domain(req))
+    low, high = melt_bounds(value_msat)
     # built from settings, not req.url_for (which is Host-header-derived,
-    # spoofable via a plain Host header even behind a proxy) - same as
-    # get_lnaddress/get_pay_callback
+    # spoofable via a plain Host header even behind a proxy)
     base, host = settings.public_base_url_and_host(str(req.base_url))
-    sig = await _certificate(note_id, amount_msat, settings.funding_source(), _domain(req))
     return LnurlWithdrawResponse(
         callback=f"{base}/w/cb",
         k1=k1,
-        minWithdrawable=amount_msat,
-        maxWithdrawable=amount_msat,
+        minWithdrawable=low,
+        maxWithdrawable=high,
         defaultDescription=f"lnurlcash bearer note on {host}",
-        mintPubkey=await mint_pubkey(settings.funding_source()),
-        c=sig,
+        payLink=f"{base}/.well-known/lnurlp/mint",
+        lnurlcash=LnurlcashNote(mintPubkey=signer, fees=_lnurlcash_fees(), c=c),
     )
 
 
+def _melt_answer(req: Request, pr: str, token: str) -> WithdrawSuccessResponse:
+    """A melt's OK: the `pr` it pays and its LUD-21 `verify`, what it
+    answered first and every retry since (LUD-25)."""
+    base = settings.public_base_url(str(req.base_url))
+    return WithdrawSuccessResponse(pr=pr, verify=f"{base}/verify/{token}")
+
+
 def _melt_into_address_fee(
-    req: Request, note_ids: list[str], pr: str, payment_hash: str, fee_pr: str, total_msat: int
+    req: Request, note_ids: list[str], pr: str, payment_hash: str, invoice_msat: int | None, value_msat: int
 ) -> WithdrawSuccessResponse:
     """A melt into this mint's own address fee invoice: the notes are burned
     and the held username registered in one transaction
     (NoteStore.pay_address_fee_with_notes), with nothing to route - so,
     unlike a melt paid out over Lightning, the outcome is certain before
-    anything burns. One no longer payable (paid, expired, or its username
-    taken meanwhile) is refused, burning nothing. Its answer is a melt's,
-    `verify` included."""
-    if pr.strip().lower() != fee_pr.lower():
-        raise HTTPException(HTTPStatus.BAD_REQUEST, "Cannot melt into an invoice this mint issued itself.")
+    anything burns. The fee invoice must be within the note's melt bounds
+    (this mint keeps what it leaves of the value, as any melt does). One no
+    longer payable (paid, expired, or its username taken meanwhile) is
+    refused, burning nothing. Its answer is a melt's, `verify` included."""
+    low, high = melt_bounds(value_msat)
+    if invoice_msat is None or not low <= invoice_msat <= high:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, _melt_amount_reason(value_msat))
     try:
-        username = notes.pay_address_fee_with_notes(note_ids, payment_hash, total_msat)
+        username, token = notes.pay_address_fee_with_notes(note_ids, payment_hash, invoice_msat)
     except PendingNoteError:
-        raise HTTPException(HTTPStatus.BAD_REQUEST, "pending")
+        raise HTTPException(HTTPStatus.BAD_REQUEST, PENDING)
     except ValueError as exc:
         raise HTTPException(HTTPStatus.BAD_REQUEST, str(exc))
     logging.info(
-        "REGISTER %s (address fee %d msat paid with %d note(s), %s)", username, total_msat, len(note_ids), payment_hash
+        "REGISTER %s (address fee %d msat paid with %d note(s), %s)",
+        username,
+        invoice_msat,
+        len(note_ids),
+        payment_hash,
     )
-    if settings.verify_enabled:
-        base = settings.public_base_url(str(req.base_url))
-        return WithdrawSuccessResponse(pr=pr, verify=f"{base}/verify/{payment_hash}")
-    return WithdrawSuccessResponse()
+    return _melt_answer(req, pr, token)
 
 
 @router.get("/w/cb", tags=["lnurlcash"], response_model=WithdrawSuccessResponse | LnurlErrorResponse)
-async def get_withdraw_callback(
-    req: Request,
-    background_tasks: BackgroundTasks,
-    k1: list[str] = Query(...),
-    pr: str | None = None,
-    amount: int | None = None,
-    p1: str | None = None,
-    p2: str | None = None,
-) -> WithdrawSuccessResponse:
-    """The lnurlcash redeem callback - see 25.md's "Redeeming a bearer
-    note" table for the k1/pr/amount combinations (melt/rotate/split/merge)
-    this implements. `pr` MUST NOT be combined with multiple k1s or with
-    `amount` (merge or split first). `p1`/`p2` are preimage hashes WALLET
-    generates for the replacement note(s) - required whenever `pr` is
-    absent, and `p2` additionally whenever `amount` is too - this mint
-    never generates one on WALLET's behalf.
+async def get_withdraw_callback(req: Request, background_tasks: BackgroundTasks) -> WithdrawSuccessResponse:
+    """A melt, plain LUD-03: exactly one `k1` and a `pr`. A swap sent by GET
+    (no `pr`) is refused, its spends already in the URL - a swap is a POST
+    (post_withdraw_callback).
 
-    Details the spec leaves to the implementation:
-    - min_mint_msat (/p/cb's dust floor for a *fresh* mint) does not apply
-      to a split's outputs - only that `change` can't go negative or land
-      at exactly 0.
-    - A melt reserves its note(s) (NoteStore.mark_pending) and replies
-      immediately per LUD-03 step 6; `_melt_pay` pays `pr` in the
-      background and only then burns or restores them (see its own
-      docstring). A `pr` naming an invoice this same mint issued via
-      /p/cb is rejected synchronously instead of being paid back to this
-      mint's own node; a `pr` whose payment hash an earlier melt already
-      used is likewise rejected (the funding source dedupes by payment
-      hash, so it would burn the note without moving funds).
-    - Every note minted here (never on melt) is signed per Offline
-      verification, over the hash WALLET supplied - omitted if no funding
-      source is configured or signing fails (see signing.sign_note).
-    - If any k1 is invalid the whole request fails atomically
-      (NoteStore.swap); a k1 already reserved by another in-flight melt
-      fails with reason "pending" instead (NoteStore.mark_pending).
-    - split rejects outright while SUNSET_MINT is on, same as /p/cb - see
-      that setting's own docstring in config.py.
-    - LUD-25's Retrying a mutation: a rotate/split/merge whose k1(s), p1, p2
-      and amount exactly match an earlier completed one gets that same
-      result replayed (c/c2 recomputed, deterministic per RFC6979)
-      instead of "already spent" (see NoteStore.find_burn/swap). Melt is
-      unaffected - LUD-25 only asks this of rotate/split/merge."""
-    if len(k1) > settings.max_k1s:
-        raise HTTPException(HTTPStatus.BAD_REQUEST, f"Too many k1s (max {settings.max_k1s}).")
+    `pr` may be for any amount from the note's value rounded down to whole
+    satoshis up to its value (melt_bounds), or amountless, which is paid
+    the note's value; the whole note is burned, and this mint keeps what
+    the `pr` leaves (luds b071263). The note is reserved
+    (NoteStore.mark_pending) and the reply goes out at once per LUD-03 step
+    6; `_melt_pay` pays `pr` in the background and only then burns or
+    restores it (see its own docstring). The OK carries LUD-21's `verify`,
+    and a retry - the same note into the same `pr` while that melt stands,
+    in flight or settled - gets the same answer. Once a melt failed and
+    restored its note, the same note may be melted into the same `pr` again,
+    with a new `verify`.
 
-    if pr is not None and (len(k1) > 1 or amount is not None):
+    A `pr` this same mint issued is refused (a mint invoice, which would
+    route a payment back to itself), except its own address fee invoice,
+    settled right here (see _melt_into_address_fee); so is a `pr` another
+    melt is paying or paid (NoteStore.mark_pending): the funding source
+    dedupes by payment hash, so it would burn the note without moving
+    funds."""
+    pairs = parse_qsl(req.url.query, keep_blank_values=True)
+    prs = _params(pairs, "pr")
+    if not prs:
         raise HTTPException(
-            HTTPStatus.BAD_REQUEST, "pr cannot be combined with multiple k1s or amount - merge or split first."
+            HTTPStatus.BAD_REQUEST, "A swap is a POST with its parameters in the body; a GET is a melt and needs pr."
         )
-
-    # split (amount is not None, since the check above already rejects it
-    # alongside pr) grows the number of outstanding notes just like a fresh
-    # mint - rejected the same way while sunsetting. rotate/merge/melt are
-    # all left alone: none of them increases this mint's liability, and a
-    # sunsetting operator still needs holders able to consolidate/redeem.
-    if settings.sunset_mint and amount is not None:
-        raise HTTPException(HTTPStatus.BAD_REQUEST, "This mint is sunsetting - splitting is disabled.")
-
-    # checked before any note is resolved, so an invalid/missing output
-    # never burns anything. p1/p2 are the WALLET-generated notes to credit:
-    # a `cp1<Q>`, or a bearer note's hex `h` (see spend.decode_note)
-    p1_id: str | None = None
-    p2_id: str | None = None
-    if pr is None:
-        p1_id = spend.decode_note(p1) if p1 is not None else None
-        if p1_id is None:
-            raise HTTPException(HTTPStatus.BAD_REQUEST, "missing p1")
-        if amount is not None:
-            p2_id = spend.decode_note(p2) if p2 is not None else None
-            if p2_id is None:
-                raise HTTPException(HTTPStatus.BAD_REQUEST, "missing p2")
-
-    # every k1 is verified against its note once, spent or not (see
-    # _verified_note) - notes of any kind mix freely in one request, per spec
-    verified: list[tuple[str, int, bool, bool]] = []
-    for note_k1 in k1:
-        try:
-            verified.append(await _verified_note(note_k1))
-        except _Rejected as exc:
-            raise HTTPException(HTTPStatus.BAD_REQUEST, exc.reason)
-    note_ids = [note_id for note_id, _, _, _ in verified]
-
-    if pr is None:
-        # LUD-25 "Retrying a mutation": a rotate/split/merge is a GET that
-        # mutates state once and only ever wants to say so once - an HTTP
-        # client's own timeout-retry, a proxy in between, or a flaky
-        # connection resending a request it never saw a reply for must see
-        # that same original result again, not "already spent" for a note
-        # this mint itself just burned. Only an EXACT match (the same set of
-        # burned notes, p1, p2 and amount as some earlier completed burn)
-        # counts as a replay; these same notes under a different p1/p2/amount
-        # is a genuine conflict, not a replay, and still reaches the ordinary
-        # already-spent error below. Matched on note ids (Q), never the raw
-        # k1 strings: one note may be opened by more than one valid spend.
-        burn = notes.find_burn(note_ids)
-        if burn is not None:
-            recorded_p1, recorded_p2, amount1_msat, amount2_msat = burn
-            recorded_amount = amount1_msat if recorded_p2 is not None else None
-            if recorded_p1 == p1_id and recorded_p2 == p2_id and recorded_amount == amount:
-                funding_source = settings.funding_source()
-                sig = await _certificate(recorded_p1, amount1_msat, funding_source, _domain(req))
-                sig2 = (
-                    await _certificate(recorded_p2, amount2_msat, funding_source, _domain(req))
-                    if recorded_p2 is not None and amount2_msat is not None
-                    else None
-                )
-                return WithdrawSuccessResponse(c=sig, c2=sig2)
-
-    # a burned note, or a retry naming other outputs (LUD-25)
-    if any(spent for _, _, spent, _ in verified):
-        raise HTTPException(HTTPStatus.BAD_REQUEST, "already in use")
-    values = [amount_msat for _, amount_msat, _, _ in verified]
-    total_msat = sum(values)
-
-    if pr is not None:
-        try:
-            decoded = bolt11.decode(pr)
-        except Exception as exc:
-            raise HTTPException(HTTPStatus.BAD_REQUEST, f"Invalid invoice: {exc!s}")
-        if decoded.amount_msat != total_msat:
-            raise HTTPException(HTTPStatus.BAD_REQUEST, f"Invoice must be for exactly {total_msat} msat.")
-        # this mint's own address fee invoice (LUD-26 lets a WALLET melt a
-        # note it holds into it): settled right here, nothing is routed
-        if decoded.has_payment_hash:
-            fee = notes.address_fee(decoded.payment_hash)
-            if fee is not None:
-                return _melt_into_address_fee(req, note_ids, pr, decoded.payment_hash, fee[0], total_msat)
-        # `pr` is itself an invoice this same mint issued via /p/cb (pending
-        # or already settled/minted) - reject outright rather than paying
-        # it. Paying it over Lightning would just be the funding source
-        # routing a payment back to itself, which real nodes handle
-        # inconsistently (some reject it as a cycle, some accept it at face
-        # value); notes.mint_pr matches regardless of settlement status,
-        # since this mint issued the invoice either way. Checked - and
-        # rejected synchronously, unlike the actual payment below - because
-        # it's a cheap local lookup, not a Lightning round-trip.
-        if decoded.has_payment_hash and notes.mint_pr(decoded.payment_hash) is not None:
-            raise HTTPException(HTTPStatus.BAD_REQUEST, "Cannot melt into an invoice this mint issued itself.")
-
-        # a payment hash an earlier melt already used is never paid into
-        # again: the funding source dedupes by payment hash (cln's xpay
-        # rejects with "already paid", lnd replays the prior payment's
-        # status), so the second melt would be confirmed against the FIRST
-        # payment and burn its note without any funds moving. Reject
-        # outright instead. Trade-off: even a genuinely failed melt keeps
-        # its melts row (NoteStore.record_melt is unconditional, for LUD-25
-        # verify), so retrying one needs a fresh invoice - BOLT-11 invoices
-        # are single-use anyway.
-        if decoded.has_payment_hash and notes.melt_pr(decoded.payment_hash) is not None:
-            raise HTTPException(HTTPStatus.BAD_REQUEST, "Invoice already used by an earlier melt - use a fresh one.")
-
-        funding_source = _funding_source()
-
-        try:
-            notes.mark_pending(note_ids, decoded.payment_hash)
-        except PendingNoteError:
-            raise HTTPException(HTTPStatus.BAD_REQUEST, "pending")
-        except ValueError as exc:
-            # a note resolved fine above but lost a race with a concurrent
-            # request before it could be reserved - same known-safe message
-            # _verified_note itself uses, not an internal error
-            raise HTTPException(HTTPStatus.BAD_REQUEST, str(exc))
-
-        # registered the moment the reservation lands - BEFORE the response
-        # goes out and the background task starts - so the monitor's
-        # periodic reconcile never mistakes this live, in-process attempt
-        # for a leftover and restores the note out from under a payment
-        # that simply hasn't reached the funding source yet (see
-        # _in_flight_melts). _melt_pay drops the registration when done.
-        _track_melt_start(decoded.payment_hash)
-        try:
-            # LUD-25 melt verify: recorded unconditionally (see
-            # NoteStore.record_melt), same as a mint invoice's own `pr` - the
-            # endpoint serves whatever was recorded while VERIFY_ENABLED is on
-            # and 404s while off (see verify_invoice), the setting also gating
-            # whether it's advertised below
-            melt_verify_url = None
-            if decoded.has_payment_hash:
-                notes.record_melt(decoded.payment_hash, pr)
-                if settings.verify_enabled:
-                    base = settings.public_base_url(str(req.base_url))
-                    melt_verify_url = f"{base}/verify/{decoded.payment_hash}"
-
-            # per LUD-03 step 6, SERVICE replies {"status": "OK"} here and only
-            # then attempts the payment asynchronously - _melt_pay runs as a
-            # background task after this response has already gone out, so it
-            # has no way left to report a failure back to the wallet (see its
-            # docstring)
-            background_tasks.add_task(_melt_pay, note_ids, pr, decoded, funding_source)
-        except Exception:
-            # never scheduled - drop the registration again so the periodic
-            # reconcile can still pick the stranded pending note up
-            _track_melt_end(decoded.payment_hash)
-            raise
-        if melt_verify_url is not None:
-            return WithdrawSuccessResponse(pr=pr, verify=melt_verify_url)
-        return WithdrawSuccessResponse()
+    k1s = _params(pairs, "k1")
+    if len(k1s) != 1:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, "A melt spends exactly one k1 - merge first.")
+    pr = prs[0]
+    try:
+        note_id, state = await _verified_note(k1s[0])
+    except _Rejected as exc:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, exc.reason)
+    # a retried melt, the same note into the same invoice, gets its original
+    # answer while that melt stands: pending or settled (LUD-25)
+    token = notes.accepted_melt(note_id, pr)
+    if token is not None:
+        return _melt_answer(req, pr, token)
+    value_msat = _outstanding(state)
 
     try:
-        if amount is not None:
-            if not 0 < amount < total_msat:
-                raise HTTPException(HTTPStatus.BAD_REQUEST, f"amount must be between 0 and {total_msat} msat.")
-            # per LUD-25, base_fee_msat (never fee_ppm - that's
-            # already been withheld once, at mint time) comes out of
-            # change, not the requested amount, so a holder can't dodge it
-            # by splitting into many dust notes and melting each
-            # separately. 0 when this SERVICE is fee-free, a no-op then.
-            change_before_fee = total_msat - amount
-            if change_before_fee < settings.base_fee_msat:
-                raise HTTPException(HTTPStatus.BAD_REQUEST, "insufficient value")
-            change_amount = change_before_fee - settings.base_fee_msat
-            # strictly *less than* base_fee_msat above only guards against a
-            # negative change_amount - change_before_fee == base_fee_msat
-            # passes that check but leaves change_amount at exactly 0, a
-            # bearer note for nothing: unlike a configurable dust floor,
-            # "nothing" is never a valid note value regardless of settings.
-            if change_amount < 1:
-                raise HTTPException(HTTPStatus.BAD_REQUEST, "insufficient value")
-            # p1_id/p2_id are validated present and well-formed above,
-            # whenever pr is None and amount is not - both true here
-            assert p1_id is not None and p2_id is not None
-            notes.swap(note_ids, [p1_id, p2_id], [amount, change_amount])
-            funding_source = settings.funding_source()
-            return WithdrawSuccessResponse(
-                c=await _certificate(p1_id, amount, funding_source, _domain(req)),
-                c2=await _certificate(p2_id, change_amount, funding_source, _domain(req)),
-            )
+        decoded = bolt11.decode(pr)
+    except Exception as exc:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, f"Invalid invoice: {exc!s}")
+    if not decoded.has_payment_hash:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, "Invalid invoice: no payment hash.")
+    # this mint's own address fee invoice (LUD-26 lets a WALLET melt a note
+    # it holds into it): settled right here, nothing is routed
+    fee = notes.address_fee(decoded.payment_hash)
+    if fee is not None and fee[0].lower() == pr.strip().lower():
+        return _melt_into_address_fee(req, [note_id], pr, decoded.payment_hash, decoded.amount_msat, value_msat)
+    low, high = melt_bounds(value_msat)
+    if decoded.amount_msat is not None and not low <= decoded.amount_msat <= high:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, _melt_amount_reason(value_msat))
+    # `pr` is itself an invoice this same mint issued (a mint invoice,
+    # pending or settled, or an address fee's that is not this one) -
+    # rejected outright rather than paid: paying it over Lightning would
+    # just be the funding source routing a payment back to itself, which
+    # real nodes handle inconsistently. A cheap local lookup, so checked
+    # synchronously, unlike the payment below.
+    if notes.mint_pr(decoded.payment_hash) is not None or fee is not None:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, "Cannot melt into an invoice this mint issued itself.")
 
-        # rotate is a merge of one note - the refund below is exactly 0
-        # then, so it's covered by this same branch without a special case.
-        # For an actual merge (n > 1), refunding (n - 1) * base_fee_msat
-        # gives back every base fee already collected beyond the single one
-        # this now-one note should have cost, per LUD-25.
-        assert p1_id is not None  # validated above, whenever pr is None
-        refund = (len(note_ids) - 1) * settings.base_fee_msat
-        merged_amount = total_msat + refund
-        notes.swap(note_ids, [p1_id], [merged_amount])
-        return WithdrawSuccessResponse(
-            c=await _certificate(p1_id, merged_amount, settings.funding_source(), _domain(req))
+    funding_source = _funding_source()
+    try:
+        notes.mark_pending([note_id], decoded.payment_hash)
+    except PendingNoteError:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, PENDING)
+    except ValueError as exc:
+        # the note lost a race with a concurrent request before it could be
+        # reserved, or the invoice is another melt's (InvoiceUsedError)
+        raise HTTPException(HTTPStatus.BAD_REQUEST, str(exc))
+
+    # registered the moment the reservation lands - BEFORE the response goes
+    # out and the background task starts - so the monitor's periodic
+    # reconcile never mistakes this live, in-process attempt for a leftover
+    # and restores the note out from under a payment that simply hasn't
+    # reached the funding source yet (see _in_flight_melts). _melt_pay drops
+    # the registration when done.
+    _track_melt_start(decoded.payment_hash)
+    try:
+        token = notes.record_melt(decoded.payment_hash, pr, note_id)
+        # an amountless pr is paid the note's value (LUD-25)
+        paid_msat = decoded.amount_msat if decoded.amount_msat is not None else value_msat
+        # per LUD-03 step 6, SERVICE replies {"status": "OK"} here and only
+        # then attempts the payment asynchronously - _melt_pay runs as a
+        # background task after this response has already gone out, so it
+        # has no way left to report a failure back to the wallet (see its
+        # docstring); the wallet follows it with `verify`
+        background_tasks.add_task(_melt_pay, [note_id], pr, decoded, funding_source, paid_msat, value_msat)
+    except Exception:
+        # never scheduled - drop the registration again so the periodic
+        # reconcile can still pick the stranded pending note up
+        _track_melt_end(decoded.payment_hash)
+        raise
+    return _melt_answer(req, pr, token)
+
+
+@router.post("/w/cb", tags=["lnurlcash"], response_model=WithdrawSuccessResponse | LnurlErrorResponse)
+async def post_withdraw_callback(req: Request) -> WithdrawSuccessResponse:
+    """LUD-25's swap, a form-encoded POST so its spends stay out of the URL:
+    every `k1` is burned and a note minted at every `p`, each `p` but the
+    last worth its `amount`, in order, and the last the rest - one fewer
+    `amount` than `p`. With as many `p` as `k1` it is a rotate, with fewer a
+    merge, with more a split. Swaps are free (luds 9f2f8b5): value already
+    inside this mint pays nothing more. Answers `"c": [cs1, ...]`, a
+    certificate per `p`, in the order of the request.
+
+    The rules LUD-25 sets: at least one `k1` and one `p`, each `amount` a
+    positive whole number of msat; two spends opening the same Q, or two
+    `p` that are the same Q (compared decoded, never as raw strings), are
+    refused; every spend must verify and hold value (answered by its state
+    otherwise: "unknown note", "pending", "already in use"), and every `p`
+    must be unknown ("pending" or "already in use" otherwise); the last `p`
+    must be worth at least 1000 msat ("insufficient value"). If any of it
+    fails, nothing is burned or minted. More `k1` or `p` than
+    settings.max_k1s is "too many k1" / "too many p". A retry - the same set
+    of notes into the same `p` and `amount` in the same order - gets its
+    original answer, certificates re-signed. A POST carrying `pr` (a melt)
+    is refused, and while SUNSET_MINT is on so is a split, which grows the
+    number of outstanding notes as minting does."""
+    pairs = _body_pairs(await req.body())
+    if _params(pairs, "pr"):
+        raise HTTPException(HTTPStatus.BAD_REQUEST, "A melt is a GET; a POST is a swap and carries no pr.")
+    k1s, ps = _params(pairs, "k1"), _params(pairs, "p")
+    if not k1s:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, "missing k1")
+    if not ps:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, "missing p")
+    if len(k1s) > settings.max_k1s:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, TOO_MANY_K1)
+    if len(ps) > settings.max_k1s:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, TOO_MANY_P)
+    amounts = [_msat(value) for value in _params(pairs, "amount")]
+    if len(amounts) + 1 != len(ps):
+        raise HTTPException(
+            HTTPStatus.BAD_REQUEST,
+            f"a swap carries one fewer amount than p: {len(ps)} p, {len(amounts)} amount",
         )
+    if settings.sunset_mint and len(ps) > len(k1s):
+        raise HTTPException(HTTPStatus.BAD_REQUEST, "This mint is sunsetting - splitting is disabled.")
+    # outputs are validated before any note is touched, compared as Q: a
+    # cp1 and its hex h are one note
+    output_ids: list[str] = []
+    for value in ps:
+        output_id = spend.decode_note(value)
+        if output_id is None:
+            raise HTTPException(HTTPStatus.BAD_REQUEST, "Invalid p.")
+        output_ids.append(output_id)
+    if len(set(output_ids)) != len(output_ids):
+        raise HTTPException(HTTPStatus.BAD_REQUEST, "two p are the same note")
+
+    # every spend must open its note, or nothing happens
+    verified: list[tuple[str, NoteState]] = []
+    for k1 in k1s:
+        try:
+            verified.append(await _verified_note(k1))
+        except _Rejected as exc:
+            raise HTTPException(HTTPStatus.BAD_REQUEST, exc.reason)
+    note_ids = [note_id for note_id, _ in verified]
+    # compared as Q, never as raw k1s: a hex preimage and its cw1, or a ck1
+    # and a cw1 of a key with a script tree, are one note
+    if len(set(note_ids)) != len(note_ids):
+        raise HTTPException(HTTPStatus.BAD_REQUEST, "the same note is spent twice")
+
+    domain = _domain(req)
+    # a retry, the same notes into the same p and amounts in the same
+    # order, gets its original answer (LUD-25)
+    burn = notes.find_burn(note_ids)
+    if (
+        burn is not None
+        and burn.to_username is None
+        and [output_id for output_id, _ in burn.outputs] == output_ids
+        and [amount for _, amount in burn.outputs[:-1]] == amounts
+    ):
+        return WithdrawSuccessResponse(
+            c=[await _certificate(output_id, amount, domain) for output_id, amount in burn.outputs]
+        )
+    value_in = sum(_outstanding(state) for _, state in verified)
+    for output_id in output_ids:
+        _fresh(await _note_state(output_id))
+    rest = value_in - sum(amounts)
+    if rest < MIN_NOTE_MSAT:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, INSUFFICIENT_VALUE)
+    outputs = list(zip(output_ids, amounts + [rest]))
+    # certified first: a note that can't be certified is never minted
+    certificates = [await _certificate(output_id, amount, domain) for output_id, amount in outputs]
+    try:
+        notes.swap(note_ids, outputs)
     except OutputCollisionError as exc:
         raise HTTPException(HTTPStatus.BAD_REQUEST, str(exc))
     except PendingNoteError:
-        raise HTTPException(HTTPStatus.BAD_REQUEST, "pending")
+        raise HTTPException(HTTPStatus.BAD_REQUEST, PENDING)
     except ValueError as exc:
         # a note resolved fine above but lost a race with a concurrent
-        # request before it could be burned - same known-safe message
-        # _verified_note itself uses, not an internal error
+        # request before it could be burned
         raise HTTPException(HTTPStatus.BAD_REQUEST, str(exc))
+    return WithdrawSuccessResponse(c=certificates)

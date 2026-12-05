@@ -1,8 +1,9 @@
 import os
 from datetime import date
 from typing import Literal
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
+import idna
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -28,8 +29,8 @@ class Settings(BaseSettings):
     # verification via the node's own signmessage RPC (see signing.py) -
     # there's no separate setting for that, it's simply unavailable without
     # a funding source. Only the credential for the chosen backend is
-    # required (macaroon for lnd, rune for cln, mnemonic for spark); the
-    # others are ignored.
+    # required (macaroon for lnd, rune for cln); the others are ignored.
+    # spark is disabled (see _spark_is_disabled).
     fundingsource_backend: Literal["lnd", "cln", "spark"] | None = None
     fundingsource_url: str | None = None
     fundingsource_macaroon: SecretStr | None = None
@@ -76,17 +77,15 @@ class Settings(BaseSettings):
     min_sendable_msat: int = Field(default=10_000, ge=1)
     max_sendable_msat: int = Field(default=1_000_000_000, ge=1)
 
-    # LUD-25's optional mint fee: withheld from every minted note's value
-    # (a flat base_fee_msat plus fee_ppm parts-per-million of the amount
-    # paid), meant to cover the routing cost of eventually paying the note
-    # back out on melt. Advertised in /p/cb's payRequest metadata (see
-    # router.get_lnaddress) so a wallet can warn the payer up front -
-    # omitted from metadata entirely (assumed fee-free per spec) when both
-    # are zero. fee_ppm is bounded well below 1_000_000 (100%): at
-    # or above that the fee can never leave a positive net amount, which
-    # sends router._min_sendable_msat's walk into a non-terminating loop -
-    # and even merely close to it, each lnaddress request burns millions of loop
-    # iterations of CPU. 100_000 (10%) keeps the walk under ~100 steps.
+    # LUD-25's fees, charged only when value enters this mint: a mint of
+    # `amount` msat credits amount - base_fee_msat - floor(amount *
+    # fee_ppm / 1e6), in whole msat, and every mint invoice quotes that
+    # credit (`lnurlcash.credit`). Advertised as `lnurlcash.fees =
+    # {"base_msat", "ppm"}` on the mint payRequest, every Lightning Address
+    # and every note's withdrawRequest (see Settings.fees_json). Swaps are
+    # free, and a melt pays the note's value, routing paid from what minting
+    # collected. fee_ppm is bounded well below 1_000_000 (100%), at or above
+    # which a mint could never credit anything.
     base_fee_msat: int = Field(default=1000, ge=0)
     # FEE_PERCENT_PPM is this setting's old name, still read if FEE_PPM is
     # unset, so a config from before the rename never silently drops its fee
@@ -95,24 +94,25 @@ class Settings(BaseSettings):
     # LUD-26's address fee: what registering a username costs, in msat,
     # against spam. A registration is then answered with an invoice for it
     # and its username held until that invoice is paid - from any wallet,
-    # or by melting a note of exactly the fee here - and released if it
-    # expires unpaid. Advertised as the third `Mint fees` value on the
-    # mint's own payRequest (mint@<domain>). 0, the default, is free;
-    # nothing is charged while username_registration_enabled is off.
+    # or by melting a note here - and released if it expires unpaid. Never
+    # advertised in advance: the registration's `pr` is the quote. 0, the
+    # default, is free; nothing is charged while
+    # username_registration_enabled is off.
     address_fee_msat: int = Field(default=0, ge=0)
 
-    # floor on a note's value net of the mint fee (not on `amount` itself,
-    # which min_sendable_msat already bounds) - guards against minting
-    # dust-value notes not worth the routing cost of ever melting them.
-    # /p/cb rejects an `amount` that would net less than this after fees.
+    # floor on a note's minted value, net of the mint fee (not on `amount`
+    # itself, which min_sendable_msat already bounds) - guards against
+    # minting dust-value notes not worth the routing cost of ever melting
+    # them. /p/cb rejects an `amount` that would credit less than this.
+    # LUD-25's own floor, 1000 msat, applies regardless.
     min_mint_msat: int = Field(default=10_000, ge=0)
 
-    # cap on the number of k1s a single /w/cb request (melt/rotate/split/
-    # merge) may name - well above any real wallet's outstanding note count
-    # (one holding more consolidates across multiple requests), just to
-    # bound the DB lookups - and query-string size - a single
-    # unauthenticated request can force
-    max_k1s: int = 100
+    # cap on the number of `k1`, and separately of `p`, a single swap
+    # (POST /w/cb) may carry - LUD-25 asks for at least 20 of each; one
+    # holding more swaps in batches ("too many k1" / "too many p"). Bounds
+    # the DB lookups and certificates a single unauthenticated request can
+    # force.
+    max_k1s: int = Field(default=100, ge=20)
 
     # winds this mint down: /p/cb (minting) and /w/cb's split branch (which,
     # like minting, grows the number of outstanding notes) both reject
@@ -254,6 +254,20 @@ class Settings(BaseSettings):
                 self.fundingsource_rune = SecretStr(rune_file.read().strip())
         return self
 
+    @field_validator("fundingsource_backend")
+    @classmethod
+    def _spark_is_disabled(cls, value: str | None) -> str | None:
+        """The spark backend is disabled: it cannot pay an amountless melt
+        invoice, nor one with a msat remainder, both of which LUD-25 (luds
+        b071263) requires a mint to pay. Its code (spark.py) stays, so it can
+        be turned back on once it does; until then a config naming it is
+        refused at startup rather than running a mint that fails melts."""
+        if value == "spark":
+            raise ValueError(
+                "FUNDINGSOURCE_BACKEND=spark is disabled: it cannot pay every melt LUD-25 requires. Use lnd or cln."
+            )
+        return value
+
     @field_validator("nostr_key")
     @classmethod
     def _nostr_key_is_32_bytes_of_hex(cls, value: SecretStr | None) -> SecretStr | None:
@@ -268,17 +282,40 @@ class Settings(BaseSettings):
         registration is disabled."""
         return self.address_fee_msat if self.username_registration_enabled else 0
 
-    def mint_fees_entry(self, with_address_fee: bool) -> str | None:
-        """LUD-25's `Mint fees: <base_fee_msat>,<fee_ppm>`, with LUD-26's
-        address fee as a third value where `with_address_fee` (the mint's
-        own payRequest). None when there is nothing to announce - a SERVICE
-        that omits it is assumed fee-free per spec."""
-        address_fee = self.address_fee() if with_address_fee else 0
-        if address_fee:
-            return f"Mint fees: {self.base_fee_msat},{self.fee_ppm},{address_fee}"
-        if self.base_fee_msat or self.fee_ppm:
-            return f"Mint fees: {self.base_fee_msat},{self.fee_ppm}"
-        return None
+    def fees_json(self) -> dict[str, int]:
+        """LUD-25's `lnurlcash.fees`, the same on the mint payRequest, every
+        Lightning Address and every note's withdrawRequest. A free mint says
+        so with zeros: the object is never left out."""
+        return {"base_msat": self.base_fee_msat, "ppm": self.fee_ppm}
+
+    def mint_credit_msat(self, amount_msat: int) -> int:
+        """What a mint of `amount_msat` credits, and what its invoice quotes
+        (LUD-25's Fees): amount - base_msat - floor(amount * ppm / 1e6), in
+        whole msat - the same formula a WALLET estimates with. May be
+        negative for an amount below the base fee; callers hold it to
+        LUD-25's 1000 msat floor."""
+        return amount_msat - self.base_fee_msat - (amount_msat * self.fee_ppm) // 1_000_000
+
+    def gross_up_msat(self, credit_msat: int) -> int:
+        """The smallest amount whose mint credits at least `credit_msat` -
+        mint_credit_msat is non-decreasing in the amount (fee_ppm < 100%),
+        so a binary search finds it. Raises RuntimeError for a fee_ppm at or
+        above 100% (which validation refuses, but a settings object mutated
+        after construction bypasses), at which no amount credits anything:
+        a loud error rather than a search that never ends."""
+        if self.fee_ppm >= 1_000_000:
+            raise RuntimeError("minSendable gross-up did not terminate - check the fee settings (fee_ppm >= 100%?)")
+        low = max(credit_msat, 0) + self.base_fee_msat
+        high = low
+        while self.mint_credit_msat(high) < credit_msat:
+            high = high * 2 + 1
+        while low < high:
+            middle = (low + high) // 2
+            if self.mint_credit_msat(middle) >= credit_msat:
+                high = middle
+            else:
+                low = middle + 1
+        return low
 
     def nostr_pubkey(self) -> str | None:
         from .nostr import pubkey_of
@@ -297,13 +334,12 @@ class Settings(BaseSettings):
         return self.base_url.rstrip("/")
 
     def spend_domains(self) -> list[str]:
-        """Every host this mint answers on (base_url's, then onion_url's) -
-        the domains a LUD-25 spend's signature may be bound to. A note's
-        spend signs whichever host its own URL carries, so each is valid."""
-        hosts = [urlparse(self.base_url).hostname]
-        if self.onion_url:
-            hosts.append(urlparse(self.onion_url).hostname)
-        return list(dict.fromkeys(host.lower() for host in hosts if host))
+        """Every domain this mint answers on (base_url's, then onion_url's),
+        in LUD-25's canonical form (see canonical_domain) - the domains a
+        LUD-25 spend's signature may be bound to. A note's spend signs
+        whichever domain its own URL carries, so each is valid."""
+        urls = [self.base_url] + ([self.onion_url] if self.onion_url else [])
+        return list(dict.fromkeys(domain for domain in map(canonical_domain, urls) if domain))
 
     def public_base_url_and_host(self, request_base_url: str) -> tuple[str, str]:
         """(public_base_url(...), its hostname) - for the routes that need
@@ -329,6 +365,25 @@ class Settings(BaseSettings):
             spark_sync_interval_secs=self.fundingsource_spark_sync_interval_secs,
             spark_account_number=self.fundingsource_spark_account_number,
         )
+
+
+def canonical_domain(url: str) -> str | None:
+    """LUD-25's `domain` of a URL or bare host: its host, lowercased, in
+    A-label (punycode) form, without port, userinfo or trailing dot - the
+    string a note's canonical spend transaction, its certificates and LUD-26
+    proofs all commit to. None for a URL without a host."""
+    host = urlsplit(url if "//" in url else f"//{url}").hostname
+    if not host:
+        return None
+    host = host.rstrip(".")
+    try:
+        # UTS #46 without transitional mapping, as IDNA 2008 registries do:
+        # "straße" stays itself (xn--strae-oqa), never "strasse"
+        return idna.encode(host, uts46=True).decode().lower()
+    except idna.IDNAError:
+        # not a valid IDN (an `_`, an IP literal's oddities): an ASCII host
+        # is its own A-label already
+        return host if host.isascii() else None
 
 
 settings = Settings()

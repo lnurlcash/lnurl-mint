@@ -117,12 +117,12 @@ def _at(monkeypatch: pytest.MonkeyPatch, now: int) -> None:
 def _fund(client: TestClient, mint_note, locked: Locked) -> None:
     """Rotate a fresh bearer note into `locked` - as a WALLET locking value."""
     k1 = mint_note(AMOUNT)
-    response = client.get(f"/w/cb?k1={k1}&p1={locked.cp1}")
+    response = client.post("/w/cb", data={"k1": k1, "p": locked.cp1})
     assert response.json().get("c"), response.text
 
 
 def _redeem(client: TestClient, k1: str, p1: str | None = None):
-    return client.get(f"/w/cb?k1={k1}&p1={p1 or fresh_secret()[1]}").json()
+    return client.post("/w/cb", data={"k1": k1, "p": p1 or fresh_secret()[1]}).json()
 
 
 def _refused(data: dict) -> bool:
@@ -139,12 +139,14 @@ def test_lock_then_redeem_by_script_path(client: TestClient, node: FakeNode, min
 
     response = _redeem(client, cw1, h)
     assert not _refused(response), response
-    assert bech32m.decode_cs1(response["c"])[0] == AMOUNT
+    assert bech32m.decode_cs1(response["c"][0])[0] == AMOUNT
     assert notes.note_amount(locked.q.hex()) is None  # burned
     assert notes.note_amount(bearer_id(h)) == AMOUNT  # re-issued under p1
 
-    # LUD-25 "Retrying a mutation": the same request again replays its result
-    assert _redeem(client, cw1, h) == response
+    # LUD-25's Retries: the same request again gets its original answer,
+    # certificates re-signed (at a fresh t, which LUD-25 allows)
+    again = _redeem(client, cw1, h)
+    assert again["status"] == "OK" and [bech32m.decode_cs1(c)[0] for c in again["c"]] == [AMOUNT]
     # ...but a different p1 is a genuine double-spend
     assert _refused(_redeem(client, cw1))
 
@@ -154,7 +156,7 @@ def test_informational_get_verifies_the_cw1_and_certifies(client: TestClient, no
     _fund(client, mint_note, locked)
     data = client.get(f"/w?k1={locked.cw1([owner])}").json()
     assert data["minWithdrawable"] == data["maxWithdrawable"] == AMOUNT
-    assert bech32m.decode_cs1(data["c"])[0] == AMOUNT
+    assert bech32m.decode_cs1(data["lnurlcash"]["c"])[0] == AMOUNT
     assert notes.note_amount(locked.q.hex()) == AMOUNT  # informational: not burned
 
 
@@ -228,11 +230,11 @@ def test_a_cw1_signed_for_another_domain_is_refused(client: TestClient, node: Fa
 
 def test_a_leaf_for_another_note_opens_nothing(client: TestClient, node: FakeNode, mint_note, owner, other):
     """A cw1 derives its own Q from its control block: another leaf names
-    another note, one never funded here - the ambiguous generic reason."""
+    another note, one never funded here: LUD-25's "unknown note"."""
     locked = _lock(pk_leaf(owner))
     _fund(client, mint_note, locked)
     elsewhere = _lock(pk_leaf(other))
-    assert _redeem(client, elsewhere.cw1([other])) == {"status": "ERROR", "reason": "Invalid or already spent k1."}
+    assert _redeem(client, elsewhere.cw1([other])) == {"status": "ERROR", "reason": "unknown note"}
     assert notes.note_amount(locked.q.hex()) == AMOUNT
 
 

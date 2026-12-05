@@ -153,14 +153,15 @@ def test_a_receipt_no_relay_takes_is_retried(client: TestClient, node: FakeNode,
 def test_an_ordinary_address_payment_publishes_nothing(client: TestClient, node: FakeNode, zaps, monkeypatch):
     monkeypatch.setattr(settings, "verify_enabled", True)
     username = _register(client)
-    pr = client.get(f"/p/{username}", params={"amount": 21_000}).json()["pr"]
+    invoice = client.get(f"/p/{username}", params={"amount": 21_000}).json()
+    pr = invoice["pr"]
     payment_hash = sha256(node.last_preimage).hexdigest()
     node.settled.add(payment_hash)
     # not a zap, but an address mint names its note only when it settles
     # (LUD-26), so the poll settles it too - and publishes nothing for it
     _receipts(node)
     assert notes.mint_settled(payment_hash)
-    assert client.get(f"/verify/{payment_hash}").json()["settled"] is True
+    assert client.get("/verify/" + invoice["verify"].rsplit("/", 1)[1]).json()["settled"] is True
     assert _receipt_for(zaps, pr) is None and notes.zap_receipt_id(payment_hash) is None
 
 
